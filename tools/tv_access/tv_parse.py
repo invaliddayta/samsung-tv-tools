@@ -157,6 +157,9 @@ PROTECTED_APP_IDS = frozenset({
     'xvvl3S1TT1.StandaloneService',
     'p2p-asm-UI',
     'org.tizen.ScreenMirroring-app-tv',
+    'acm-watcher',
+    'com.samsung.tv.glscreensaver-launcher',
+    'com.samsung.tv.spotlight-ss',
 })
 
 _SYSTEM_APP_SUFFIXES = (
@@ -203,6 +206,8 @@ KNOWN_USER_APPS = frozenset({
 # Friendly names for common appIds when displaying `tv status`.
 APPID_FRIENDLY_NAMES = {
     'com.samsung.tv.csfs': 'Home (Smart Hub)',
+    'com.samsung.tv.spotlight-ss': 'Screensaver',
+    'com.samsung.tv.glscreensaver-launcher': 'Screensaver',
     'com.samsung.tv.cobalt-yt': 'YouTube',
     'com.samsung.tv.cobalt-ytkids': 'YouTube Kids',
     'MoonfinApp.moonfin': 'Moonfin',
@@ -708,7 +713,33 @@ def build_youtube_url(target, mode='auto'):
     return 'https://www.youtube.com/tv?' + urllib.parse.urlencode({'vq': raw})
 
 
-def build_youtube_launch_shell(url, app_id='com.samsung.tv.cobalt-yt'):
-    """Build the verified Cobalt `launch_app ... PAYLOAD` command."""
+def extract_appid_from_title(title):
+    """Extract a Tizen appId from a binary path title like `/usr/apps/<appid>/bin/...`."""
+    if not title or not isinstance(title, str):
+        return None
+    m = re.match(r'^/(?:opt/)?usr/apps/([^/\s]+)/', title.strip())
+    return m.group(1) if m else None
+
+
+def build_youtube_launch_shell(url, app_id='com.samsung.tv.cobalt-yt', cold_retry_delay=4.0):
+    """Build the verified Cobalt `launch_app ... PAYLOAD` command.
+
+    On cold start, Cobalt boots to the YouTube Home screen and can ignore the
+    initial PAYLOAD; when the app is not already running, wait briefly for
+    Cobalt to initialize and re-deliver the deep link so playback/search opens.
+    """
     payload = json.dumps({'values': url}, separators=(',', ':'))
-    return f'launch_app {shlex.quote(app_id)} PAYLOAD {shlex.quote(payload)}'
+    q_app = shlex.quote(app_id)
+    q_payload = shlex.quote(payload)
+    launch = f'launch_app {q_app} PAYLOAD {q_payload}'
+    if cold_retry_delay <= 0:
+        return launch
+    return (
+        f'if app_launcher -S 2>/dev/null | grep -Fq {q_app}; then\n'
+        f'  {launch}\n'
+        f'else\n'
+        f'  {launch}\n'
+        f'  sleep {cold_retry_delay:g}\n'
+        f'  {launch}\n'
+        f'fi'
+    )

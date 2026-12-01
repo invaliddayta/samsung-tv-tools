@@ -88,7 +88,11 @@ class ParseTests(unittest.TestCase):
             tv_parse.resolve_app_id('nonexistentapp', installed, running)
 
     def test_select_background_apps(self):
-        running = tv_parse.parse_running_apps(SAMPLE_RUNNING)
+        running = tv_parse.parse_running_apps(SAMPLE_RUNNING) + [
+            {'app_id': 'acm-watcher', 'pid': 18299},
+            {'app_id': 'com.samsung.tv.glscreensaver-launcher', 'pid': 16345},
+            {'app_id': 'com.samsung.tv.spotlight-ss', 'pid': 24477},
+        ]
         targets = tv_parse.select_background_apps(running, fg_pid=801, fg_appid='MoonfinApp.moonfin')
         ids = [t['app_id'] for t in targets]
         self.assertEqual(ids, ['org.tizen.netflix-app', 'com.samsung.tv.cobalt-yt', 'org.tizen.browser'])
@@ -96,6 +100,11 @@ class ParseTests(unittest.TestCase):
             running, fg_pid=801, fg_appid='MoonfinApp.moonfin', keep=['org.tizen.netflix-app']
         )
         self.assertEqual([t['app_id'] for t in kept], ['com.samsung.tv.cobalt-yt', 'org.tizen.browser'])
+        self.assertEqual(
+            tv_parse.extract_appid_from_title('/usr/apps/com.samsung.tv.spotlight-ss/bin/ScreenSaverContent.dll'),
+            'com.samsung.tv.spotlight-ss',
+        )
+        self.assertIsNone(tv_parse.extract_appid_from_title('wrtjs'))
 
     def test_mem_buxton_pkginfo_playback(self):
         mem = tv_parse.parse_free_mem(SAMPLE_FREE)
@@ -163,6 +172,10 @@ class ParseTests(unittest.TestCase):
         cmd = tv_parse.build_youtube_launch_shell('https://www.youtube.com/tv?vq=lofi+beats')
         self.assertIn('launch_app com.samsung.tv.cobalt-yt PAYLOAD', cmd)
         self.assertIn('{"values":"https://www.youtube.com/tv?vq=lofi+beats"}', cmd)
+        self.assertIn('app_launcher -S', cmd)
+        self.assertIn('sleep 4', cmd)
+        direct = tv_parse.build_youtube_launch_shell('https://www.youtube.com/tv?vq=lofi+beats', cold_retry_delay=0)
+        self.assertNotIn('sleep', direct)
 
 
 class ConfigAndHttpTests(unittest.TestCase):
@@ -422,8 +435,21 @@ class CliIntegrationTests(unittest.TestCase):
         exec_mock.assert_not_called()
 
     def test_volume_fallback_and_mute_idempotent(self):
-        # UPnP SetVolume ignored -> falls back to key steps
-        vols = iter([18, 18, 20])
+        # UPnP SetVolume works after short propagation delay -> no key fallback
+        vols_upnp = iter([27, 27, 28])
+        with patch('tv_http.get_volume', side_effect=lambda *a, **kw: next(vols_upnp)), \
+             patch('tv_http.set_volume_upnp', return_value=None), \
+             patch('tv_session.execute') as exec_mock, \
+             patch('time.sleep'):
+            code, out, err = self._run_cli(['volume', '+1', '--tv', '192.0.2.10', '--json'])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data['method'], 'upnp')
+        self.assertEqual(data['volume'], 28)
+        exec_mock.assert_not_called()
+
+        # UPnP SetVolume ignored across all polls -> falls back to key steps
+        vols = iter([18, 18, 18, 18, 20])
         with patch('tv_http.get_volume', side_effect=lambda *a, **kw: next(vols)), \
              patch('tv_http.set_volume_upnp', return_value=None), \
              patch('tv_session.execute', return_value=(0, b'ok\n', b'', 0)) as exec_mock, \
@@ -438,10 +464,44 @@ class CliIntegrationTests(unittest.TestCase):
         # Already muted -> mute on is a no-op
         with patch('tv_http.get_mute', return_value=True), \
              patch('tv_session.execute') as exec_mock:
-            code, out, _ = self._run_cli(['--tv', '192.0.2.10', '--json', 'mute', 'on'])
+            code, out, _ = self._run_cli(['mute', 'on', '--tv', '192.0.2.10', '--json'])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)['method'], 'noop')
         exec_mock.assert_not_called()
+
+        # Mute on prefers XF86AudioMute key and polls until GetMute flips
+        mutes = iter([False, False, True])
+        with patch('tv_http.get_mute', side_effect=lambda *a, **kw: next(mutes)), \
+             patch('tv_http.set_mute_upnp') as upnp_mute, \
+             patch('tv_session.execute', return_value=(0, b'ok\n', b'', 0)) as exec_mock, \
+             patch('time.sleep'):
+            code, out, err = self._run_cli(['mute', 'on', '--tv', '192.0.2.10', '--json'])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data['method'], 'key')
+        self.assertTrue(data['mute'])
+        upnp_mute.assert_not_called()
+        self.assertIn('XF86AudioMute', exec_mock.call_args[0][1])
+
+    def test_trailing_flags_and_html_unescape(self):
+        # Trailing --json works, config set --tv stays with config subcommand, moonfin trailing auth flags hoist
+        self.assertEqual(
+            tv_cli._normalize_argv(['status', '--json', '--tv', '192.0.2.10']),
+            ['--json', '--tv', '192.0.2.10', 'status'],
+        )
+        self.assertEqual(
+            tv_cli._normalize_argv(['config', 'set', '--tv', '192.0.2.10', '--json']),
+            ['--json', 'config', 'set', '--tv', '192.0.2.10'],
+        )
+        self.assertEqual(
+            tv_cli._normalize_argv(['moonfin', 'status', '--user', 'alice', '--api-key', 'tok', '--json']),
+            ['--json', 'moonfin', '--user', 'alice', '--api-key', 'tok', 'status'],
+        )
+        # HTML-escaped TV name unescaped in status JSON
+        with patch('tv_http.get_device_info', return_value={'device': {'PowerState': 'off', 'name': '77&quot; OLED'}}):
+            code, out, err = self._run_cli(['status', '--json', '--tv', '192.0.2.10'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['name'], '77" OLED')
 
     def test_close_bg_youtube_text_power_and_moonfin_play(self):
         # close-bg --dry-run and real close

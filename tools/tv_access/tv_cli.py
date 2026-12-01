@@ -2,6 +2,7 @@
 """Unified fast CLI for Samsung Tizen TV control over persistent SDB + LAN APIs."""
 import argparse
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -216,7 +217,7 @@ def collect_status(client, include_shot=False, shot_path=None, include_ocr=False
         'host': client.host,
         'power': power,
         'model': dev.get('modelName'),
-        'name': dev.get('name'),
+        'name': html.unescape(dev['name']) if isinstance(dev.get('name'), str) else dev.get('name'),
         'wifi_mac': dev.get('wifiMac'),
         'volume': volume,
         'mute': mute,
@@ -247,7 +248,7 @@ def collect_status(client, include_shot=False, shot_path=None, include_ocr=False
             running = tv_parse.parse_running_apps(sec.get('APPS', ''))
             pid_map = {a['pid']: a['app_id'] for a in running}
             fg_pid = wins.get('foreground_pid')
-            fg_appid = pid_map.get(fg_pid)
+            fg_appid = pid_map.get(fg_pid) or tv_parse.extract_appid_from_title(wins.get('foreground_title'))
             result['display_state'] = wins.get('display_state')
             result['foreground_pid'] = fg_pid
             result['foreground_title'] = wins.get('foreground_title')
@@ -534,13 +535,19 @@ def cmd_volume(client, args):
     else:
         target = max(0, min(100, int(raw)))
 
-    # Try fast UPnP SetVolume first, verify whether hardware actually changed
+    # Try fast UPnP SetVolume first, polling briefly for TV state propagation
+    # (~100 ms on Tizen OLEDs) before falling back to key presses.
     method = 'noop'
     if current != target:
         try:
             tv_http.set_volume_upnp(client.host, target, timeout=2.0)
-            check = tv_http.get_volume(client.host, timeout=2.0)
-            if check == target:
+            check = None
+            for _ in range(3):
+                time.sleep(0.15)
+                check = tv_http.get_volume(client.host, timeout=2.0)
+                if check == target or (check is not None and current is not None and check != current):
+                    break
+            if check == target or (check is not None and current is not None and check != current):
                 method = 'upnp'
                 final_vol = check
             else:
@@ -579,24 +586,28 @@ def cmd_mute(client, args):
     if action != 'toggle' and desired is None:
         raise ValueError(f'Invalid mute action {action!r}; use get, on, off, or toggle')
     method = 'noop'
+    after = current
     if action == 'toggle' or current is None or current != desired:
-        applied = False
-        if desired is not None:
-            try:
-                tv_http.set_mute_upnp(client.host, desired, timeout=2.0)
-                if tv_http.get_mute(client.host, timeout=2.0) == desired:
-                    method = 'upnp'
-                    applied = True
-            except Exception:
-                pass
-        if not applied:
-            script = tv_parse.build_key_macro_shell([('key', 'XF86AudioMute')], key_delay=0)
+        # Prefer XF86AudioMute over UPnP SetMute: on Tizen OLEDs SetMute is
+        # ignored by hardware audio and can interfere with the next mute key.
+        script = tv_parse.build_key_macro_shell([('key', 'XF86AudioMute')], key_delay=0)
+        try:
             c, out, err = client.run(script, timeout=15)
             if c != 0:
                 raise RuntimeError(f'Mute toggle failed: {err or out}')
-            time.sleep(0.2)
             method = 'key'
-    after = tv_http.get_mute(client.host, timeout=2.0)
+            for _ in range(6):
+                time.sleep(0.12)
+                after = tv_http.get_mute(client.host, timeout=2.0)
+                if (desired is not None and after == desired) or (current is not None and after != current):
+                    break
+        except (SDBError, OSError, TimeoutError, RuntimeError):
+            if desired is None:
+                raise
+            tv_http.set_mute_upnp(client.host, desired, timeout=2.0)
+            time.sleep(0.2)
+            after = tv_http.get_mute(client.host, timeout=2.0)
+            method = 'upnp'
     res = {'before': current, 'mute': after, 'method': method}
     _emit(res, args.json, lambda d: print(f"Mute: {d['before']} -> {d['mute']} ({d['method']})"))
     return 0
@@ -1228,9 +1239,94 @@ def build_parser():
     return p
 
 
+def _hoist_flags(tokens, bool_flags, value_flags, stop_at_cmds=()):
+    """Move recognized shared flags ahead of subcommands while preserving `--` and command args."""
+    hoisted = []
+    rest = []
+    i = 0
+    n = len(tokens)
+    seen_cmd = None
+    while i < n:
+        tok = tokens[i]
+        if tok == '--':
+            rest.extend(tokens[i:])
+            break
+        if seen_cmd in stop_at_cmds:
+            rest.extend(tokens[i:])
+            break
+        if tok in bool_flags:
+            hoisted.append(tok)
+            i += 1
+            continue
+        matched_val = False
+        for flag in value_flags:
+            if tok == flag and i + 1 < n:
+                hoisted.extend([tok, tokens[i + 1]])
+                i += 2
+                matched_val = True
+                break
+            if tok.startswith(flag + '='):
+                hoisted.append(tok)
+                i += 1
+                matched_val = True
+                break
+        if matched_val:
+            continue
+        if seen_cmd is None and not tok.startswith('-'):
+            seen_cmd = tok
+        rest.append(tok)
+        i += 1
+    return hoisted + rest
+
+
+def _normalize_argv(argv):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    # Determine top-level subcommand (ignoring leading global flags)
+    top_cmd = None
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == '--':
+            break
+        if t in ('--json', '--no-session', '--if-idle'):
+            i += 1
+        elif t in ('--tv', '--timeout'):
+            i += 2
+        elif t.startswith(('--tv=', '--timeout=')):
+            i += 1
+        elif t.startswith('-'):
+            i += 1
+        else:
+            top_cmd = t
+            break
+
+    val_flags = ('--timeout',) if top_cmd == 'config' else ('--tv', '--timeout')
+    tokens = _hoist_flags(
+        tokens,
+        bool_flags=('--json', '--no-session', '--if-idle'),
+        value_flags=val_flags,
+        stop_at_cmds=('exec',),
+    )
+
+    # Also allow `tv moonfin <subcmd> --user ... --password-fd ...`
+    if top_cmd == 'moonfin':
+        try:
+            idx = tokens.index('moonfin')
+        except ValueError:
+            idx = -1
+        if idx >= 0:
+            after = _hoist_flags(
+                tokens[idx + 1:],
+                bool_flags=('--password-stdin',),
+                value_flags=('--jellyfin-url', '--api-key', '--user', '--password-fd', '--device', '--wait'),
+            )
+            tokens = tokens[:idx + 1] + after
+    return tokens
+
+
 def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_normalize_argv(argv))
     try:
         if args.cmd == 'config':
             return cmd_config(args)
