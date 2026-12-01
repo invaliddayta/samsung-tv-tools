@@ -31,7 +31,7 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     # Check every destination before installing any link.
-    pairs = [(root/name, args.bin_dir/name) for name in ('tv-access', 'tv-key', 'tv-shot')]
+    pairs = [(root/name, args.bin_dir/name) for name in ('tv', 'tv-access', 'tv-key', 'tv-shot')]
     if args.skill_dir:
         pairs.append((root/'SKILL.md', args.skill_dir/'SKILL.md'))
     for source, dest in pairs:

@@ -40,6 +40,27 @@ Target precedence: `--tv HOST`, `TV_HOST`, then `tv_host` in
 ## Commands
 
 ```sh
+tv status
+tv status --shot --ocr --json
+tv launch youtube
+tv close netflix
+tv close-bg --dry-run
+tv youtube aqz-KE-bpKQ
+tv youtube search "lofi beats"
+tv youtube playlist PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI
+tv moonfin play "Show Name" --season 1 --episode 1 --pause
+tv play
+tv pause
+tv seek +30
+tv volume +5
+tv mute off
+tv power on --mac AA:BB:CC:DD:EE:FF
+tv input hdmi1
+tv key home Down*3 sleep:0.5 ok
+tv text "search query" --submit
+tv shot /tmp/tv.png --ocr
+tv update-moonfin --check
+tv session status
 tv-access --probe
 tv-access --report
 tv-access 'id -u'
@@ -49,6 +70,42 @@ tv-key XF86Home Down*3 Return sleep:2
 tv-shot /tmp/tv.png
 tv-shot /tmp/full.png --full
 ```
+
+### Fast persistent session (`tv`)
+
+`tv` automatically starts an idle-expiring loopback root session (`SdbSession.dll`,
+default idle timeout 900 s) using the same archive-root bootstrap as `tv-access`,
+bringing repeated commands from ~3–4 s down to ~80–120 ms and pulling files
+(screenshots, backups) in a single authenticated connection. No boot service is
+installed; the TV-side process deletes its staging directory on idle expiry or
+`tv session stop`. Pass `--no-session` (or `TV_NO_SESSION=1`) to fall back to
+one-shot `tv-access`.
+
+Pass `--if-idle` on visible or mutating `tv` commands to check `tv status` first
+and refuse the action (exit 2) if media is currently playing.
+
+### Deep links and Moonfin updates
+
+- **YouTube (Cobalt):** `tv youtube` launches `com.samsung.tv.cobalt-yt` via
+  `launch_app ... PAYLOAD '{"values":"..."}'` for direct video URLs/IDs,
+  playlists, and `https://www.youtube.com/tv?vq=...` searches.
+- **Moonfin (Jellyfin Sessions API):** `tv moonfin` talks to a configured
+  Jellyfin server (`--jellyfin-url` / `JELLYFIN_URL` / `config.json`) using
+  either an API key (`JELLYFIN_API_KEY`) or username + password from
+  `--password-fd` / `--password-stdin` / `JELLYFIN_PASSWORD`, and drives the TV's
+  Moonfin client directly (`play`, `pause`, `resume`, `stop`, `seek`, `search`,
+  `message`).
+- **Moonfin in-place updates:** `tv update-moonfin --check` compares the TV's
+  installed `MoonfinApp` version against GitHub Releases (`Moonfin-Client/Smart-TV`).
+  Without `--check`, it verifies Moonfin is not in the foreground, backs up
+  `/opt/usr/apps/MoonfinApp` and `/opt/usr/home/owner/apps_rw/MoonfinApp`
+  locally, signs the official `.wgt` offline with your Tizen author/distributor
+  `.p12` certificates (`--cert-dir` or `--author-p12`/`--distributor-p12`), and
+  runs an in-place `pkgcmd -i -t wgt` upgrade that preserves Jellyfin login and
+  settings. Passwords are supplied via `--password-fd`, `--password-stdin`,
+  `TV_SIGN_PASSWORD`, or `--password-file` and are never written to `config.json`.
+
+### Low-level `tv-access` / `tv-key` / `tv-shot`
 
 `--probe` checks the full root path, reports the build and says whether it is
 listed in `compatibility.json`. A handshake alone does not prove root. Require

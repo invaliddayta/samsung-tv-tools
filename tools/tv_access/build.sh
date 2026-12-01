@@ -8,8 +8,10 @@ if [[ "$mode" != --bootstrap-only ]]; then
     mkdir -p build
     if command -v mcs >/dev/null 2>&1; then
         mcs -target:exe -out:build/SdbJob.dll src/SdbJob.cs
+        mcs -target:exe -out:build/SdbSession.dll src/SdbSession.cs
     else
         nix shell nixpkgs#mono -c mcs -target:exe -out:build/SdbJob.dll src/SdbJob.cs
+        nix shell nixpkgs#mono -c mcs -target:exe -out:build/SdbSession.dll src/SdbSession.cs
     fi
 fi
 if [[ "$mode" != --runner-only ]]; then
@@ -21,5 +23,5 @@ if [[ "$mode" != --runner-only ]]; then
     fi
 fi
 printf 'Built artifact hashes (SHA256SUMS is intentionally NOT overwritten):\n'
-sha256sum bootstrap/SamsungTvArchiveRoot.dll bootstrap/SamsungTvArchiveRoot.runtimeconfig.json build/SdbJob.dll
+sha256sum bootstrap/SamsungTvArchiveRoot.dll bootstrap/SamsungTvArchiveRoot.runtimeconfig.json build/SdbJob.dll build/SdbSession.dll
 printf 'Compare against the shipped/tested set: sha256sum -c SHA256SUMS (run before rebuilding).\nRebuilt artifacts must pass the offline tests and a live smoke run before replacing them.\n'

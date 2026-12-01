@@ -11,6 +11,7 @@ No firmware flash.
 
 | Feature | What it does |
 |---|---|
+| Unified `tv` CLI | Fast persistent-session control: status, apps, close-bg, YouTube/Moonfin deep links, volume/mute, power/WoL, inputs, text typing, screenshots + OCR, Moonfin updates |
 | Root shell | Run bounded commands over SDB with stdout, stderr and exit status |
 | Remote control | Send key presses with `tv-key` |
 | Screenshots | Capture the compositor with `tv-shot` (not protected video) |
@@ -41,7 +42,8 @@ SMACK/UEP and read-only filesystem restrictions still apply.
 
 | Command | Purpose |
 |---|---|
-| `tv-access 'command'` | Run a root command |
+| `tv status` / `tv launch` / `tv ...` | Fast unified TV control (status, apps, close-bg, YouTube/Moonfin deep links, playback, volume/mute, power/WoL, input, keys, text, shot, Moonfin updates) |
+| `tv-access 'command'` | Run a one-shot root command |
 | `tv-access --probe` | Check root access and whether the build is listed |
 | `tv-access --report` | Generate a shareable compatibility report |
 | `tv-key XF86Home` | Send remote-control keys |

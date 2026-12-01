@@ -31,7 +31,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.config.read_text()), {'tv_host': 'tv.example.invalid'})
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
-        for name in ('tv-access', 'tv-key', 'tv-shot'):
+        for name in ('tv', 'tv-access', 'tv-key', 'tv-shot'):
             self.assertEqual((self.bindir/name).resolve(), ROOT/name)
         self.assertEqual((self.skilldir/'SKILL.md').resolve(), ROOT/'SKILL.md')
 

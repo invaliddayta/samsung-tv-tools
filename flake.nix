@@ -64,7 +64,7 @@
             mkdir -p "$destination" "$out/bin"
             cp -R tools profiles docs README.md compatibility.json CONTRIBUTING.md SECURITY.md THIRD_PARTY.md LICENSE "$destination/"
             find "$destination/tools" -type d '(' -name __pycache__ -o -name tests ')' -prune -exec rm -rf {} +
-            for tool in tv-access tv-key tv-shot; do
+            for tool in tv tv-access tv-key tv-shot; do
               makeWrapper "$destination/tools/tv_access/$tool" "$out/bin/$tool" --prefix PATH : ${pkgs.lib.makeBinPath runtime}
             done
             makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/tv-setup" --add-flags "$destination/tools/tv-setup.py" --prefix PATH : ${pkgs.lib.makeBinPath runtime}
@@ -88,6 +88,7 @@
           };
         in {
           default = app "tv-access";
+          tv = app "tv";
           tv-access = app "tv-access";
           tv-setup = app "tv-setup";
           tv-key = app "tv-key";
