@@ -531,7 +531,8 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertIn('string:Shift_L', script)
         self.assertIn('string:Return', script)
 
-        # power on via WoL when TV is off -> standby -> on
+        # power on via WoL when TV is off -> transient standby -> on
+        # Must NOT send XF86PowerOff when WoL reaches 'on' on its own.
         states = iter([
             None,
             {'device': {'PowerState': 'standby'}},
@@ -540,13 +541,41 @@ class CliIntegrationTests(unittest.TestCase):
         with patch('tv_http.get_device_info', side_effect=lambda *a, **kw: next(states)), \
              patch('tv_http.send_wol', return_value=6) as wol, \
              patch('tv_http.wait_for_tcp', return_value=True), \
-             patch('tv_session.execute', return_value=(0, b'ok\n', b'', 0)):
+             patch('tv_session.execute', return_value=(0, b'ok\n', b'', 0)) as ex, \
+             patch('time.sleep'):
             code, out, err = self._run_cli(['--tv', '192.0.2.10', '--json', 'power', 'on', '--mac', 'aa:bb:cc:dd:ee:ff'])
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out), {'power': 'on', 'wol_sent': True})
         wol.assert_called_once()
+        ex.assert_not_called()
 
-        # moonfin play with --season --episode --pause
+        # power off polls until PowerState transitions from on -> standby
+        off_states = iter([
+            {'device': {'PowerState': 'on'}},
+            {'device': {'PowerState': 'on'}},
+            {'device': {'PowerState': 'standby'}},
+        ])
+        with patch('tv_http.get_device_info', side_effect=lambda *a, **kw: next(off_states)), \
+             patch('tv_session.execute', return_value=(0, b'ok\n', b'', 0)), \
+             patch('time.sleep'):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', '--json', 'power', 'off'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {'before': 'on', 'power': 'standby'})
+
+        # mute off retries XF86AudioMute once if the first press is dropped
+        mute_states = iter([True] + [True] * 6 + [False])
+        with patch('tv_http.get_mute', side_effect=lambda *a, **kw: next(mute_states)), \
+             patch('tv_session.execute', return_value=(0, b'ok\n', b'', 0)) as ex, \
+             patch('time.sleep'):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', '--json', 'mute', 'off'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {'before': True, 'mute': False, 'method': 'key'})
+        self.assertEqual(ex.call_count, 2)
+
+        # bixby context client is classified as a protected system app
+        self.assertTrue(tv_parse.is_protected_system_app('com.samsung.tv.bixby-context-client'))
+
+        # moonfin play with --season --episode --pause also foregrounds Moonfin
         fake_jf = MagicMock()
         fake_jf.resolve_playable_item.return_value = {
             'Id': 'ep99', 'Name': 'Episode 1', 'SeriesName': 'Show X', 'ParentIndexNumber': 1, 'IndexNumber': 1,
@@ -555,7 +584,9 @@ class CliIntegrationTests(unittest.TestCase):
             {'Id': 'sess-1', 'Client': 'Moonfin', 'DeviceName': 'TV', 'SupportsRemoteControl': True},
             {'Id': 'sess-1', 'NowPlayingItem': {'Id': 'ep99'}},
         ]
-        with patch('tv_cli._build_jellyfin_client', return_value=fake_jf), patch('time.sleep'):
+        with patch('tv_cli._build_jellyfin_client', return_value=fake_jf), \
+             patch('tv_session.execute', return_value=(0, b'launched\n', b'', 0)) as ex, \
+             patch('time.sleep'):
             code, out, err = self._run_cli([
                 '--tv', '192.0.2.10', '--json', 'moonfin', 'play', 'Show', 'X',
                 '--season', '1', '--episode', '1', '--pause',
@@ -563,8 +594,20 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         res = json.loads(out)
         self.assertTrue(res['paused'])
+        ex.assert_called_once()
+        self.assertIn('app_launcher -s MoonfinApp.moonfin', ex.call_args[0][1])
         fake_jf.play_items.assert_called_once()
         fake_jf.send_playstate.assert_called_once_with('sess-1', 'Pause')
+
+        # moonfin status idle plain output has no trailing whitespace
+        fake_jf_idle = MagicMock()
+        fake_jf_idle.find_moonfin_session.return_value = {
+            'Id': 'sess-1', 'Client': 'Moonfin', 'DeviceName': 'TV', 'SupportsRemoteControl': True,
+        }
+        with patch('tv_cli._build_jellyfin_client', return_value=fake_jf_idle):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', 'moonfin', 'status'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, 'Moonfin (TV): idle\n')
 
         # update-moonfin --check
         with patch('tv_moonfin.fetch_release', return_value={

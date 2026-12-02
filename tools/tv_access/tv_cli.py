@@ -592,15 +592,20 @@ def cmd_mute(client, args):
         # ignored by hardware audio and can interfere with the next mute key.
         script = tv_parse.build_key_macro_shell([('key', 'XF86AudioMute')], key_delay=0)
         try:
-            c, out, err = client.run(script, timeout=15)
-            if c != 0:
-                raise RuntimeError(f'Mute toggle failed: {err or out}')
-            method = 'key'
-            for _ in range(6):
-                time.sleep(0.12)
-                after = tv_http.get_mute(client.host, timeout=2.0)
-                if (desired is not None and after == desired) or (current is not None and after != current):
+            for attempt in range(2):
+                c, out, err = client.run(script, timeout=15)
+                if c != 0:
+                    raise RuntimeError(f'Mute toggle failed: {err or out}')
+                method = 'key'
+                for _ in range(6):
+                    time.sleep(0.12)
+                    after = tv_http.get_mute(client.host, timeout=2.0)
+                    if (desired is not None and after == desired) or (current is not None and after != current):
+                        break
+                if current is None or after != current or (desired is not None and after == desired):
                     break
+                if attempt == 0:
+                    time.sleep(0.3)
         except (SDBError, OSError, TimeoutError, RuntimeError):
             if desired is None:
                 raise
@@ -628,26 +633,53 @@ def cmd_power(client, args):
             _emit(res, args.json, lambda d: print('TV is already on'))
             return 0
         wol_sent = False
-        if power == 'off':
+
+        def _poll_until_on(max_seconds):
+            nonlocal power
+            deadline = time.monotonic() + max_seconds
+            while time.monotonic() < deadline:
+                info2 = tv_http.get_device_info(client.host, timeout=1.5)
+                if info2 is not None:
+                    st = str(info2.get('device', {}).get('PowerState') or '').lower()
+                    if st:
+                        power = st
+                elif power == 'standby':
+                    power = 'off'
+                if power == 'on':
+                    return True
+                time.sleep(0.5)
+            return power == 'on'
+
+        def _send_wol_and_wait():
+            nonlocal wol_sent
             mac = tv_config.resolve_mac(args.mac)
             if not mac:
-                raise ValueError('TV is off; provide --mac, TV_MAC, or tv_mac in config.json for Wake-on-LAN')
+                return False
             tv_http.send_wol(mac, host=client.host, broadcast=args.broadcast)
             wol_sent = True
             tv_http.wait_for_tcp(client.host, 8001, timeout=args.wait)
-            info = tv_http.get_device_info(client.host, timeout=2.0)
-            power = str((info or {}).get('device', {}).get('PowerState') or '').lower() or 'unknown'
+            # On Tizen OLEDs, REST :8001 transiently reports PowerState=standby
+            # for ~2-3s after WoL before transitioning to PowerState=on on its own.
+            # Wait for that transition before sending XF86PowerOff (which would
+            # otherwise toggle the TV right back into standby).
+            _poll_until_on(min(args.wait, 8.0))
+            return True
+
+        if power == 'off':
+            if not _send_wol_and_wait():
+                raise ValueError('TV is off; provide --mac, TV_MAC, or tv_mac in config.json for Wake-on-LAN')
         if power != 'on':
-            # Wake from standby via SDB power key
+            # Wake from standby via SDB power key; fall back to WoL if SDB is
+            # unreachable or the TV dropped into deep standby mid-transition.
             script = tv_parse.build_key_macro_shell([('key', 'XF86PowerOff')], key_delay=0)
-            client.run(script, timeout=20)
-            deadline = time.monotonic() + args.wait
-            while time.monotonic() < deadline:
-                info = tv_http.get_device_info(client.host, timeout=1.5)
-                power = str((info or {}).get('device', {}).get('PowerState') or '').lower() or power
-                if power == 'on':
-                    break
-                time.sleep(0.5)
+            try:
+                client.run(script, timeout=15)
+                _poll_until_on(min(args.wait, 6.0))
+            except (SDBError, OSError, TimeoutError, RuntimeError):
+                if wol_sent or not _send_wol_and_wait():
+                    raise
+            if power != 'on' and not wol_sent:
+                _send_wol_and_wait()
         res = {'power': power, 'wol_sent': wol_sent}
         _emit(res, args.json, lambda d: print(f"Power: {d['power']} (wol={d['wol_sent']})"))
         return 0
@@ -662,9 +694,14 @@ def cmd_power(client, args):
         c, out, err = client.run(script, timeout=15)
         if c != 0:
             raise RuntimeError(f'Power toggle failed: {err or out}')
-        time.sleep(1.0)
-        info2 = tv_http.get_device_info(client.host, timeout=2.0)
-        after = str((info2 or {}).get('device', {}).get('PowerState') or '').lower() or 'standby'
+        after = power
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            info2 = tv_http.get_device_info(client.host, timeout=1.5)
+            after = str((info2 or {}).get('device', {}).get('PowerState') or '').lower() or ('off' if info2 is None else 'standby')
+            if after != power:
+                break
         res = {'before': power, 'power': after}
         _emit(res, args.json, lambda d: print(f"Power: {d['before']} -> {d['power']}"))
         return 0
@@ -778,8 +815,17 @@ def _build_jellyfin_client(args):
 def _resolve_moonfin_session(client, jf, args, auto_launch=False):
     hint = getattr(args, 'device', None) or tv_config.load_config().get('moonfin_device_name')
     session = jf.find_moonfin_session(device_hint=hint)
-    if session or not auto_launch:
+    if session:
+        if auto_launch:
+            # Ensure Moonfin is brought to the foreground even if its Jellyfin
+            # WebSocket session was already alive in the background.
+            try:
+                client.run('app_launcher -s MoonfinApp.moonfin', timeout=15)
+            except (SDBError, OSError, TimeoutError, RuntimeError):
+                pass
         return session
+    if not auto_launch:
+        return None
     client.run('app_launcher -s MoonfinApp.moonfin', timeout=20)
     deadline = time.monotonic() + getattr(args, 'wait', 20.0)
     while time.monotonic() < deadline:
@@ -852,8 +898,10 @@ def cmd_moonfin(client, args):
             'position_sec': round(tv_jellyfin.ticks_to_seconds(ps['PositionTicks']), 1) if ps.get('PositionTicks') is not None else None,
         }
         _emit(res, args.json, lambda d: print(
-            f"Moonfin ({d['device']}): {d['now_playing'] or 'idle'} "
-            + (f"({'paused' if d['paused'] else 'playing'} @ {d['position_sec']}s)" if d['now_playing'] else '')
+            f"Moonfin ({d['device']}): {d['now_playing']}"
+            f" ({'paused' if d['paused'] else 'playing'} @ {d['position_sec']}s)"
+            if d['now_playing']
+            else f"Moonfin ({d['device']}): idle"
         ))
         return 0
 

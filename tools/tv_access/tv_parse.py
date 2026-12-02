@@ -176,6 +176,7 @@ _SYSTEM_APP_SUFFIXES = (
 
 _SYSTEM_APP_PREFIXES = (
     'com.samsung.tizen.',
+    'com.samsung.tv.bixby',
     'com.samsung.tv.home.',
     'com.samsung.tv.coba.setting',
     'com.samsung.tv.vd-',
