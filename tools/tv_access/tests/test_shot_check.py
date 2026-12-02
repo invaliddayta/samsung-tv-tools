@@ -118,6 +118,42 @@ class EmptyTests(unittest.TestCase):
                     self.assertEqual(shot_check.main(['shot_check.py', str(path)]), 0)
                     self.assertEqual('almost entirely black' in err.getvalue(), warned)
 
+    def test_inspect_png_blank_and_content_frames(self):
+        # All-transparent (Moonfin DRM compositor output)
+        trans = shot_check.inspect_png(encode(image(40, 30, background=(0, 0, 0, 0)), 40))
+        self.assertTrue(trans['blank_frame'])
+        self.assertEqual(trans['blank_reason'], 'transparent')
+        self.assertEqual(trans['visible_fraction'], 0.0)
+        self.assertIn('protected DRM', trans['warning'])
+
+        # All-black opaque
+        black = shot_check.inspect_png(encode(image(40, 30, background=(0, 0, 0, 255)), 40))
+        self.assertTrue(black['blank_frame'])
+        self.assertEqual(black['blank_reason'], 'black')
+
+        # All-white opaque (RGBA and RGB)
+        white_rgba = shot_check.inspect_png(encode(image(40, 30, background=(255, 255, 255, 255)), 40))
+        self.assertTrue(white_rgba['blank_frame'])
+        self.assertEqual(white_rgba['blank_reason'], 'white')
+        white_rgb = shot_check.inspect_png(encode(image(40, 30, background=(250, 250, 250), bpp=3), 40, bpp=3))
+        self.assertTrue(white_rgb['blank_frame'])
+        self.assertEqual(white_rgb['blank_reason'], 'white')
+
+        # Near-uniform solid color placeholder
+        uniform = shot_check.inspect_png(encode(image(40, 30, background=(40, 80, 120, 255)), 40))
+        self.assertTrue(uniform['blank_frame'])
+        self.assertEqual(uniform['blank_reason'], 'uniform')
+
+        # Normal UI with varied content (50% dark blue, 50% bright yellow)
+        ui_rows = image(40, 15, background=(20, 40, 80, 255)) + image(40, 15, background=(240, 220, 40, 255))
+        ui = shot_check.inspect_png(encode(ui_rows, 40))
+        self.assertFalse(ui['blank_frame'])
+        self.assertIsNone(ui['blank_reason'])
+        self.assertIsNone(ui['warning'])
+
+        # Invalid PNG returns None
+        self.assertIsNone(shot_check.inspect_png(b'not a png'))
+
 
 if __name__ == '__main__':
     unittest.main()

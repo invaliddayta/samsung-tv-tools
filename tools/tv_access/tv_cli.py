@@ -24,9 +24,19 @@ import tv_sdb
 import tv_session
 
 STATUS_SCRIPT = r"""
-enlightenment_info -topvwins 2>/dev/null || true
+TOP=$(enlightenment_info -topvwins 2>/dev/null || true)
+printf '%s\n' "$TOP"
 printf '\n===SECTION:APPS===\n'
-app_launcher -S 2>/dev/null || true
+APPS=$(app_launcher -S 2>/dev/null || true)
+printf '%s\n' "$APPS"
+printf '\n===SECTION:CMDLINES===\n'
+printf '%s\n' "$APPS" | sed -n 's/.*(\([0-9][0-9]*\)).*/\1/p' | sort -u | while read -r p; do
+    if [ -r "/proc/$p/cmdline" ]; then
+        printf '%s\t' "$p"
+        tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null
+        printf '\n'
+    fi
+done
 printf '\n===SECTION:MEM===\n'
 free -m 2>/dev/null || true
 printf '\n===SECTION:SOURCE===\n'
@@ -36,12 +46,43 @@ buxton2ctl get system db/device-detector-service/source-activity 2>/dev/null || 
 printf '\n===SECTION:MEDIACTRL===\n'
 buxton2ctl get system db/media-controller/latest_server/name 2>/dev/null || true
 buxton2ctl get system db/media-controller/latest_server/playback_state 2>/dev/null || true
+printf '\n===SECTION:PULSE===\n'
+XDG_RUNTIME_DIR=/run/pulse pactl list sink-inputs 2>/dev/null | awk '
+  /^Sink Input #/ { if (in_blk) printf "%s|%s|%s\n", corked, role, pid; in_blk=1; corked=""; role=""; pid="" }
+  /^[[:space:]]*Corked:/ { corked=$2 }
+  /media\.role = / { gsub(/"/, "", $3); role=$3 }
+  /application\.process\.id = / { gsub(/"/, "", $3); pid=$3 }
+  END { if (in_blk) printf "%s|%s|%s\n", corked, role, pid }
+' || true
 printf '\n===SECTION:PCM===\n'
-grep -rn 'RUNNING' /proc/asound/card*/pcm*/sub*/status 2>/dev/null || true
+grep -rn 'RUNNING' /proc/asound/card*/pcm*p/sub*/status 2>/dev/null || true
 printf '\n===SECTION:FGFDS===\n'
-FG_PID=$(enlightenment_info -topvwins 2>/dev/null | awk '$10 == "O" {print $4; exit}')
+FG_PID=$(printf '%s\n' "$TOP" | awk '$10 == "O" {print $4; exit}')
+FG_FDS=""
 if [ -n "$FG_PID" ] && [ -d "/proc/$FG_PID/fd" ]; then
-    ls -l "/proc/$FG_PID/fd" 2>/dev/null | grep -E '/dev/(video|snd/compr)' || true
+    FG_FDS=$(ls -l "/proc/$FG_PID/fd" 2>/dev/null | grep -E '/dev/(video|snd/compr)' || true)
+    printf '%s\n' "$FG_FDS"
+fi
+if [ -n "$FG_FDS" ]; then
+    printf '\n===SECTION:FGACT1===\n'
+    awk '{print "PROC_CPU", $14+$15}' "/proc/$FG_PID/stat" 2>/dev/null || true
+    awk '
+      /^Name:/ { n=$2 }
+      /^voluntary_ctxt_switches:/ {
+        if (n ~ /^(render_thread|omx_outbuffer|omxaudiodec|OmxAudioThread|video_appsrc|audio_appsrc)/)
+          print FILENAME, n, $2
+      }
+    ' /proc/$FG_PID/task/*/status 2>/dev/null || true
+    sleep 0.25
+    printf '\n===SECTION:FGACT2===\n'
+    awk '{print "PROC_CPU", $14+$15}' "/proc/$FG_PID/stat" 2>/dev/null || true
+    awk '
+      /^Name:/ { n=$2 }
+      /^voluntary_ctxt_switches:/ {
+        if (n ~ /^(render_thread|omx_outbuffer|omxaudiodec|OmxAudioThread|video_appsrc|audio_appsrc)/)
+          print FILENAME, n, $2
+      }
+    ' /proc/$FG_PID/task/*/status 2>/dev/null || true
 fi
 """.strip()
 
@@ -174,14 +215,23 @@ def capture_screenshot(client, out_path=None, full=False, ocr=False):
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.tv-shot.') as stage:
         raw_file = Path(stage) / 'raw.png'
         raw_file.write_bytes(data)
-        empty_warning = None
-        try:
-            ratio = shot_check.visible_fraction(raw_file)
-            if ratio is not None and ratio < shot_check.THRESHOLD:
-                empty_warning = f'capture is almost entirely black/transparent ({ratio * 100:.1f}% visible; protected video or HDMI may be active)'
-        except Exception:
-            pass
+        inspect = shot_check.inspect_png(data)
+        blank_frame = bool(inspect and inspect.get('blank_frame'))
+        blank_reason = inspect.get('blank_reason') if inspect else None
+        visible_fraction = inspect.get('visible_fraction') if inspect else None
+        warnings = []
+        if inspect and inspect.get('warning'):
+            warnings.append(inspect['warning'])
         ocr_text = _run_ocr(raw_file) if ocr else None
+        ocr_empty = bool(ocr and not ocr_text)
+        if ocr:
+            if ocr_text is None:
+                warnings.append('OCR failed or tesseract is unavailable on PATH')
+            elif not ocr_text:
+                if blank_frame:
+                    warnings.append('OCR found no text (blank/protected DRM frame — video plane is not captured)')
+                else:
+                    warnings.append('OCR found no readable text in screenshot')
         out_staged = Path(stage) / dest.name
         if full:
             shutil.copy2(raw_file, out_staged)
@@ -198,9 +248,28 @@ def capture_screenshot(client, out_path=None, full=False, ocr=False):
         'path': str(dest),
         'raw_bytes': len(data),
         'full': full,
-        'warning': empty_warning,
+        'blank_frame': blank_frame,
+        'blank_reason': blank_reason,
+        'visible_fraction': visible_fraction,
+        'warning': warnings[0] if warnings else None,
+        'warnings': warnings,
         'ocr': ocr_text,
+        'ocr_empty': ocr_empty,
     }
+
+
+def _annotate_preload(running, wins, cmdlines_text=''):
+    """Mark each running app dict with `preload: bool` using cmdline + window presence."""
+    window_pids = {w['pid'] for w in (wins or {}).get('windows', [])}
+    cmdlines = tv_parse.parse_proc_cmdlines(cmdlines_text)
+    annotated = []
+    for item in running:
+        pid = item['pid']
+        preload = tv_parse.is_preload_process(cmdlines.get(pid, ''), has_window=(pid in window_pids))
+        entry = dict(item)
+        entry['preload'] = preload
+        annotated.append(entry)
+    return annotated
 
 
 def collect_status(client, include_shot=False, shot_path=None, include_ocr=False):
@@ -230,9 +299,17 @@ def collect_status(client, include_shot=False, shot_path=None, include_ocr=False
         'foreground_title': None,
         'source': None,
         'playing': False,
-        'playback': {'playing': False, 'decoder_active': False, 'signals': []},
+        'playback': {
+            'playing': False,
+            'state': 'idle',
+            'paused': False,
+            'decoder_open': False,
+            'decoder_active': False,
+            'signals': [],
+        },
         'memory': {},
         'running_user_apps': [],
+        'preloaded_apps': [],
     }
 
     if power == 'off':
@@ -245,7 +322,11 @@ def collect_status(client, include_shot=False, shot_path=None, include_ocr=False
             result['sdb_reachable'] = True
             sec = _split_sections(out)
             wins = tv_parse.parse_topvwins(sec.get('TOP', ''))
-            running = tv_parse.parse_running_apps(sec.get('APPS', ''))
+            running = _annotate_preload(
+                tv_parse.parse_running_apps(sec.get('APPS', '')),
+                wins,
+                sec.get('CMDLINES', ''),
+            )
             pid_map = {a['pid']: a['app_id'] for a in running}
             fg_pid = wins.get('foreground_pid')
             fg_appid = pid_map.get(fg_pid) or tv_parse.extract_appid_from_title(wins.get('foreground_title'))
@@ -257,19 +338,26 @@ def collect_status(client, include_shot=False, shot_path=None, include_ocr=False
             result['memory'] = tv_parse.parse_free_mem(sec.get('MEM', ''))
             result['source'] = tv_parse.parse_source_info(sec.get('SOURCE', ''), sec.get('ACTIVITY', ''))
             mc_lines = sec.get('MEDIACTRL', '').splitlines()
+            mc_server = tv_parse.parse_buxton_value(mc_lines[0]) if mc_lines else None
             mc_state = tv_parse.parse_buxton_value(mc_lines[1]) if len(mc_lines) > 1 else None
+            running_ids = {a['app_id'] for a in running}
             playback = tv_parse.assess_playback(
                 fg_fds_text=sec.get('FGFDS', ''),
                 pcm_status_text=sec.get('PCM', ''),
                 media_ctrl_state=mc_state,
                 upnp_transport=transport,
                 fg_appid=fg_appid,
+                fg_act1_text=sec.get('FGACT1', ''),
+                fg_act2_text=sec.get('FGACT2', ''),
+                pulse_text=sec.get('PULSE', ''),
+                media_ctrl_server=mc_server,
+                running_app_ids=running_ids,
             )
             result['playback'] = playback
             result['playing'] = playback['playing']
-            result['running_user_apps'] = [
-                a['app_id'] for a in running if not tv_parse.is_protected_system_app(a['app_id'])
-            ]
+            non_system = [a for a in running if not tv_parse.is_protected_system_app(a['app_id'])]
+            result['running_user_apps'] = [a['app_id'] for a in non_system if not a['preload']]
+            result['preloaded_apps'] = [a['app_id'] for a in non_system if a['preload']]
     except (SDBError, OSError, TimeoutError, RuntimeError) as error:
         result['sdb_error'] = str(error)
 
@@ -315,17 +403,20 @@ def _format_status(st):
         print(f"Input:      {src.get('name', 'unknown')} (code={src.get('code')}){extra}")
     pb = st.get('playback') or {}
     sigs = ', '.join(pb.get('signals') or []) or 'none'
-    print(f"Playing:    {'yes' if st.get('playing') else 'no'} (signals: {sigs})")
+    state_tag = ' [paused]' if pb.get('paused') else ''
+    print(f"Playing:    {'yes' if st.get('playing') else 'no'}{state_tag} (signals: {sigs})")
     mem = st.get('memory') or {}
     if mem:
         print(f"Memory:     {mem.get('available_mb', '?')} MB available / {mem.get('total_mb', '?')} MB total (swap used {mem.get('swap_used_mb', '?')} MB)")
     if st.get('running_user_apps'):
         print(f"User apps:  {', '.join(st['running_user_apps'])}")
+    if st.get('preloaded_apps'):
+        print(f"Preloaded:  {', '.join(st['preloaded_apps'])}")
     shot = st.get('screenshot')
     if shot:
         print(f"Screenshot: {shot['path']} ({shot['raw_bytes']} bytes)")
-        if shot.get('warning'):
-            print(f"Warning:    {shot['warning']}", file=sys.stderr)
+        for warn in (shot.get('warnings') or ([shot['warning']] if shot.get('warning') else [])):
+            print(f"Warning:    {warn}", file=sys.stderr)
         if shot.get('ocr'):
             print('OCR:\n' + shot['ocr'])
     print(f"Latency:    {st.get('elapsed_ms')} ms")
@@ -353,19 +444,42 @@ def cmd_status(client, args):
 
 
 def cmd_apps(client, args):
-    installed, running = _get_installed_and_running(client)
-    running_map = {a['app_id']: a['pid'] for a in running}
     if args.running:
+        script = (
+            'enlightenment_info -topvwins 2>/dev/null || true\n'
+            'printf "\\n===SECTION:APPS===\\n"\n'
+            'APPS=$(app_launcher -S 2>/dev/null || true)\n'
+            'printf "%s\\n" "$APPS"\n'
+            'printf "\\n===SECTION:CMDLINES===\\n"\n'
+            'printf "%s\\n" "$APPS" | sed -n "s/.*(\\([0-9][0-9]*\\)).*/\\1/p" | sort -u | while read -r p; do\n'
+            '    if [ -r "/proc/$p/cmdline" ]; then\n'
+            '        printf "%s\\t" "$p"; tr "\\0" " " < "/proc/$p/cmdline" 2>/dev/null; printf "\\n"\n'
+            '    fi\n'
+            'done\n'
+        )
+        c, out, err = client.run(script, timeout=15)
+        if c != 0:
+            raise RuntimeError(f'Failed to list running apps: {err or out}')
+        sec = _split_sections(out)
+        wins = tv_parse.parse_topvwins(sec.get('TOP', ''))
+        running = _annotate_preload(
+            tv_parse.parse_running_apps(sec.get('APPS', '')),
+            wins,
+            sec.get('CMDLINES', ''),
+        )
         items = [
             {
                 'app_id': a['app_id'],
                 'pid': a['pid'],
                 'system': tv_parse.is_protected_system_app(a['app_id']),
+                'preload': a['preload'],
             }
             for a in running
             if args.all or not tv_parse.is_protected_system_app(a['app_id'])
         ]
     else:
+        installed, running = _get_installed_and_running(client)
+        running_map = {a['app_id']: a['pid'] for a in running}
         items = [
             {
                 'label': a['label'],
@@ -378,8 +492,13 @@ def cmd_apps(client, args):
     def show(rows):
         for r in rows:
             if 'pid' in r:
-                tag = ' [sys]' if r['system'] else ''
-                print(f"{r['app_id']:<40} pid={r['pid']}{tag}")
+                tags = []
+                if r.get('system'):
+                    tags.append('[sys]')
+                if r.get('preload'):
+                    tags.append('[preload]')
+                tag_str = (' ' + ' '.join(tags)) if tags else ''
+                print(f"{r['app_id']:<40} pid={r['pid']}{tag_str}")
             else:
                 run_tag = f" (running pid={r['running_pid']})" if r['running_pid'] else ''
                 print(f"{r['label'] or '-':<32} {r['app_id']}{run_tag}")
@@ -412,16 +531,32 @@ def cmd_close(client, args):
 
 
 def cmd_close_bg(client, args):
-    c, out, err = client.run(
-        'enlightenment_info -topvwins 2>/dev/null; printf "\\n===APPS===\\n"; app_launcher -S 2>/dev/null; printf "\\n===MEM===\\n"; free -m 2>/dev/null',
-        timeout=15,
+    inspect_script = (
+        'enlightenment_info -topvwins 2>/dev/null || true\n'
+        'printf "\\n===APPS===\\n"\n'
+        'APPS=$(app_launcher -S 2>/dev/null || true)\n'
+        'printf "%s\\n" "$APPS"\n'
+        'printf "\\n===CMDLINES===\\n"\n'
+        'printf "%s\\n" "$APPS" | sed -n "s/.*(\\([0-9][0-9]*\\)).*/\\1/p" | sort -u | while read -r p; do\n'
+        '    if [ -r "/proc/$p/cmdline" ]; then\n'
+        '        printf "%s\\t" "$p"; tr "\\0" " " < "/proc/$p/cmdline" 2>/dev/null; printf "\\n"\n'
+        '    fi\n'
+        'done\n'
+        'printf "\\n===MEM===\\n"\n'
+        'free -m 2>/dev/null || true\n'
     )
+    c, out, err = client.run(inspect_script, timeout=15)
     if c != 0:
         raise RuntimeError(f'Failed to inspect running apps: {err or out}')
     p1, rest = out.split('===APPS===', 1)
-    p2, p3 = rest.split('===MEM===', 1)
+    if '===CMDLINES===' in rest:
+        p2, rest2 = rest.split('===CMDLINES===', 1)
+        cmdlines_text, p3 = rest2.split('===MEM===', 1)
+    else:
+        cmdlines_text = ''
+        p2, p3 = rest.split('===MEM===', 1)
     wins = tv_parse.parse_topvwins(p1)
-    running = tv_parse.parse_running_apps(p2)
+    running = _annotate_preload(tv_parse.parse_running_apps(p2), wins, cmdlines_text)
     mem_before = tv_parse.parse_free_mem(p3)
     pid_map = {a['pid']: a['app_id'] for a in running}
     fg_pid = wins.get('foreground_pid')
@@ -432,7 +567,17 @@ def cmd_close_bg(client, args):
             keep_ids.append(tv_parse.resolve_app_id(k, running=running))
         except ValueError:
             keep_ids.append(k)
-    targets = tv_parse.select_background_apps(running, fg_pid=fg_pid, fg_appid=fg_appid, keep=keep_ids)
+    include_preload = bool(getattr(args, 'include_preload', False))
+    targets = tv_parse.select_background_apps(
+        running, fg_pid=fg_pid, fg_appid=fg_appid, keep=keep_ids, include_preload=include_preload
+    )
+    skipped_preload = []
+    if not include_preload:
+        all_with_preload = tv_parse.select_background_apps(
+            running, fg_pid=fg_pid, fg_appid=fg_appid, keep=keep_ids, include_preload=True
+        )
+        target_ids = {t['app_id'] for t in targets}
+        skipped_preload = [t['app_id'] for t in all_with_preload if t['app_id'] not in target_ids]
     closed = []
     if targets and not args.dry_run:
         term_cmd = '\n'.join(f'app_launcher -t {shlex.quote(t["app_id"])} 2>/dev/null || true' for t in targets)
@@ -447,15 +592,24 @@ def cmd_close_bg(client, args):
         'foreground_app': fg_appid,
         'targets': [t['app_id'] for t in targets],
         'closed': closed,
+        'skipped_preload': skipped_preload,
         'available_mb_before': mem_before.get('available_mb'),
         'available_mb_after': mem_after.get('available_mb'),
     }
     def show(d):
+        preload_note = (
+            f"; skipped {len(d['skipped_preload'])} preload app(s): {', '.join(d['skipped_preload'])}"
+            if d.get('skipped_preload')
+            else ''
+        )
         if not d['targets']:
-            print(f"No background user apps to close (keeping foreground {d['foreground_app']}; {d['available_mb_before']} MB available)")
+            print(
+                f"No background user apps to close (keeping foreground {d['foreground_app']}"
+                f"{preload_note}; {d['available_mb_before']} MB available)"
+            )
             return
         verb = 'Would close' if d['dry_run'] else 'Closed'
-        print(f"{verb} {len(d['targets'])} app(s): {', '.join(d['targets'])}")
+        print(f"{verb} {len(d['targets'])} app(s): {', '.join(d['targets'])}{preload_note}")
         if not d['dry_run']:
             print(f"Available RAM: {d['available_mb_before']} MB -> {d['available_mb_after']} MB")
     _emit(res, args.json, show)
@@ -780,8 +934,8 @@ def cmd_youtube(client, args):
 def cmd_shot(client, args):
     res = capture_screenshot(client, out_path=args.out, full=args.full, ocr=args.ocr)
     def show(d):
-        if d.get('warning'):
-            print(f"tv shot: warning: {d['warning']}", file=sys.stderr)
+        for warn in (d.get('warnings') or ([d['warning']] if d.get('warning') else [])):
+            print(f"tv shot: warning: {warn}", file=sys.stderr)
         print(d['path'])
         if d.get('ocr'):
             print(d['ocr'])
@@ -812,6 +966,12 @@ def _build_jellyfin_client(args):
     return jf
 
 
+def _progress(args, message):
+    """Emit concise progress to stderr only in human mode (never pollutes --json)."""
+    if not getattr(args, 'json', False):
+        print(f'tv: {message}', file=sys.stderr, flush=True)
+
+
 def _resolve_moonfin_session(client, jf, args, auto_launch=False):
     hint = getattr(args, 'device', None) or tv_config.load_config().get('moonfin_device_name')
     session = jf.find_moonfin_session(device_hint=hint)
@@ -826,10 +986,11 @@ def _resolve_moonfin_session(client, jf, args, auto_launch=False):
         return session
     if not auto_launch:
         return None
+    _progress(args, 'launching Moonfin and waiting for Jellyfin session...')
     client.run('app_launcher -s MoonfinApp.moonfin', timeout=20)
     deadline = time.monotonic() + getattr(args, 'wait', 20.0)
     while time.monotonic() < deadline:
-        time.sleep(1.0)
+        time.sleep(0.5)
         session = jf.find_moonfin_session(device_hint=hint)
         if session:
             return session
@@ -928,9 +1089,10 @@ def cmd_moonfin(client, args):
         )
         paused = False
         if args.pause:
+            _progress(args, 'waiting for playback to start before pausing...')
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
-                time.sleep(0.8)
+                time.sleep(0.5)
                 cur = jf.find_moonfin_session(device_hint=session['Id'])
                 if cur and (cur.get('NowPlayingItem') or {}).get('Id') == item['Id']:
                     jf.send_playstate(session['Id'], 'Pause')
@@ -1080,10 +1242,10 @@ def cmd_session(client, args):
         info = tv_session.start(client.host, idle=args.idle)
     elif sub == 'stop':
         stopped = tv_session.stop(client.host)
-        info = {'stopped': stopped}
+        info = {'stopped': bool(stopped)}
     else:
         raise ValueError(f'Unknown session action {sub!r}')
-    _emit(info, args.json, lambda d: print(json.dumps(d)))
+    _emit(info, args.json, lambda d: print(json.dumps(d), flush=True))
     return 0
 
 
@@ -1149,9 +1311,10 @@ def build_parser():
     sp = sub.add_parser('close', help='terminate an app by friendly name or appId')
     sp.add_argument('app', help='app name or appId')
 
-    sp = sub.add_parser('close-bg', help='close background user apps to free RAM (keeps foreground & system)')
+    sp = sub.add_parser('close-bg', help='close background user apps to free RAM (keeps foreground, system & preload)')
     sp.add_argument('--dry-run', action='store_true', help='show which apps would be closed without closing')
     sp.add_argument('--keep', action='append', default=[], help='additional app name/ID to keep running')
+    sp.add_argument('--include-preload', action='store_true', help='also terminate warm-preload / recovery pool apps (may respawn)')
 
     sp = sub.add_parser('youtube', aliases=['yt'], help='open YouTube video, search, or playlist via Cobalt deep link')
     sp.add_argument('target', nargs='+', help='video ID/URL, playlist ID, or `search <query>` / `playlist <id>`')

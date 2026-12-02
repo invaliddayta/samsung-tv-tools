@@ -82,7 +82,25 @@ installed; the TV-side process deletes its staging directory on idle expiry or
 one-shot `tv-access`.
 
 Pass `--if-idle` on visible or mutating `tv` commands to check `tv status` first
-and refuse the action (exit 2) if media is currently playing.
+and refuse the action (exit 2) if media is actively playing. `tv status`
+distinguishes active decoding (`playing: true`, `state: "playing"`,
+`decoder_rendering`) from paused streams that keep `/dev/video*` or
+`/dev/snd/compr*` open (`playing: false`, `state: "paused"`, `paused: true`,
+`decoder_open: true`, `decoder_active: false`), and ignores transient Home/UI
+ALSA sound effects when no media stream is active.
+
+`tv apps --running` tags Smart Hub warm-preload / recovery pool processes
+(windowless Tizen AUL preload/backgroundAtStartup PIDs such as `org.tizen.browser`
+or `org.tizen.netflix-app`) with `[preload]` (`preload: true` in `--json`), and
+`tv status` lists them separately in `preloaded_apps`. `tv close-bg` skips
+preload-pool processes by default (reporting them in `skipped_preload`) so it
+does not chase instant respawns; pass `--include-preload` to opt in.
+
+`tv shot` / `tv status --shot --ocr` inspect captured PNGs for blank/protected
+DRM frames (transparent, black, white, or near-uniform layers). In human mode,
+warnings and empty-OCR notes print to stderr; in `--json` mode, the result
+includes `blank_frame`, `blank_reason`, `visible_fraction`, `warning`,
+`warnings`, and `ocr_empty`.
 
 ### Deep links and Moonfin updates
 

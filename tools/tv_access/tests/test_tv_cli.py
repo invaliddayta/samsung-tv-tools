@@ -620,6 +620,282 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(json.loads(out)['update_available'])
 
+    def test_playback_pause_vs_playing_and_alsa_false_positives(self):
+        fds = '241 -> /dev/snd/comprC2D1\n246 -> /dev/video10\n'
+        act_t1 = (
+            'PROC_CPU 13916\n'
+            '/proc/801/task/4843/status OmxAudioThread 100\n'
+            '/proc/801/task/4844/status omxaudiodec-omx 200\n'
+            '/proc/801/task/4845/status omx_outbuffer 300\n'
+            '/proc/801/task/4848/status render_thread-o 400\n'
+        )
+        act_t2_playing = (
+            'PROC_CPU 14199\n'
+            '/proc/801/task/4843/status OmxAudioThread 125\n'
+            '/proc/801/task/4844/status omxaudiodec-omx 218\n'
+            '/proc/801/task/4845/status omx_outbuffer 314\n'
+            '/proc/801/task/4848/status render_thread-o 414\n'
+        )
+        act_t2_paused = (
+            'PROC_CPU 13918\n'
+            '/proc/801/task/4843/status OmxAudioThread 101\n'
+            '/proc/801/task/4844/status omxaudiodec-omx 200\n'
+            '/proc/801/task/4845/status omx_outbuffer 300\n'
+            '/proc/801/task/4848/status render_thread-o 400\n'
+        )
+
+        playing = tv_parse.assess_playback(
+            fg_fds_text=fds, fg_act1_text=act_t1, fg_act2_text=act_t2_playing, fg_appid='MoonfinApp.moonfin'
+        )
+        self.assertTrue(playing['playing'])
+        self.assertEqual(playing['state'], 'playing')
+        self.assertFalse(playing['paused'])
+        self.assertTrue(playing['decoder_open'])
+        self.assertTrue(playing['decoder_active'])
+        self.assertIn('decoder_rendering', playing['signals'])
+
+        paused = tv_parse.assess_playback(
+            fg_fds_text=fds, fg_act1_text=act_t1, fg_act2_text=act_t2_paused, fg_appid='MoonfinApp.moonfin'
+        )
+        self.assertFalse(paused['playing'])
+        self.assertEqual(paused['state'], 'paused')
+        self.assertTrue(paused['paused'])
+        self.assertTrue(paused['decoder_open'])
+        self.assertFalse(paused['decoder_active'])
+        self.assertIn('decoder_paused', paused['signals'])
+
+        # Non-OMX player fallback uses PROC_CPU delta
+        non_omx_paused = tv_parse.assess_playback(
+            fg_fds_text=fds, fg_act1_text='PROC_CPU 1000\n', fg_act2_text='PROC_CPU 1002\n'
+        )
+        self.assertFalse(non_omx_paused['playing'])
+        self.assertTrue(non_omx_paused['paused'])
+        non_omx_playing = tv_parse.assess_playback(
+            fg_fds_text=fds, fg_act1_text='PROC_CPU 1000\n', fg_act2_text='PROC_CPU 1025\n'
+        )
+        self.assertTrue(non_omx_playing['playing'])
+
+        # Home screen / UI sound / draining ALSA PCM alone must NOT mark playing=True
+        home_ui = tv_parse.assess_playback(
+            fg_fds_text='',
+            pcm_status_text='/proc/asound/card0/pcm0p/sub0/status:state: RUNNING\n',
+            fg_appid='com.samsung.tv.csfs',
+        )
+        self.assertFalse(home_ui['playing'])
+        self.assertEqual(home_ui['state'], 'idle')
+        self.assertIn('alsa_pcm_running', home_ui['signals'])
+
+        # Effect PCMs and capture devices are filtered out of signals completely
+        effect_pcm = tv_parse.assess_playback(
+            pcm_status_text=(
+                '/proc/asound/card0/pcm2p/sub0/status:state: RUNNING\n'
+                '/proc/asound/card0/pcm8p/sub0/status:state: RUNNING\n'
+                '/proc/asound/card3/pcm0p/sub0/status:state: RUNNING\n'
+                '/proc/asound/card2/pcm12c/sub0/status:state: RUNNING\n'
+            )
+        )
+        self.assertFalse(effect_pcm['playing'])
+        self.assertEqual(effect_pcm['signals'], [])
+
+        # PulseAudio uncorked media stream -> playing=True; corked preload -> playing=False
+        pulse_corked = tv_parse.assess_playback(pulse_text='yes|media|31279\n')
+        self.assertFalse(pulse_corked['playing'])
+        pulse_active = tv_parse.assess_playback(pulse_text='no|media|999\n')
+        self.assertTrue(pulse_active['playing'])
+        self.assertIn('pulse_media_playing', pulse_active['signals'])
+
+        # Stale media-controller server not running -> ignored
+        stale_mc = tv_parse.assess_playback(
+            media_ctrl_state=1,
+            media_ctrl_server='rJeHak5zRg.Spotify',
+            running_app_ids={'com.samsung.tv.csfs'},
+        )
+        self.assertFalse(stale_mc['playing'])
+        live_mc = tv_parse.assess_playback(
+            media_ctrl_state=1,
+            media_ctrl_server='rJeHak5zRg.Spotify',
+            running_app_ids={'com.samsung.tv.csfs', 'rJeHak5zRg.Spotify'},
+        )
+        self.assertTrue(live_mc['playing'])
+
+    def test_preload_detection_apps_and_close_bg(self):
+        # Real Tizen AUL base64 bundle tokens from QE77S90C
+        browser_preload_cmd = (
+            '/opt/usr/apps/org.tizen.browser/bin/browser `zaybxcwdveuftgsh` '
+            'Preloading IAAAAAEEAAALAAAAUHJlbG9hZGluZwAFAAAAdHJ1ZQA= '
+            '__K_CONTEXT_MGR_INTERNAL_LAUNCH_TYPE '
+            'PgAAAAEEAAAlAAAAX19LX0NPTlRFWFRfTUdSX0lOVEVSTkFMX0xBVU5DSF9UWVBFAAkAAAByZWNvdmVyeQA= '
+            '__AUL_CALLER_APPID__ MwAAAAEEAAAVAAAAX19BVUxfQ0FMTEVSX0FQUElEX18ADgAAAHR2Y3R4LW1hbmFnZXIA'
+        )
+        netflix_preload_cmd = (
+            '/opt/usr/apps/org.tizen.netflix-app/bin/netflix-app `zaybxcwdveuftgsh` '
+            'http://samsung.com/appcontrol/data/launch_mode '
+            'UwAAAAEEAAAvAAAAaHR0cDovL3NhbXN1bmcuY29tL2FwcGNvbnRyb2wvZGF0YS9sYXVuY2hfbW9kZQAUAAAAYmFja2dyb3VuZEF0U3RhcnR1cAA= '
+            '__APPFW_LAUNCH_TYPE_IDENTIFIER__ NAAAAAEEAAAhAAAAX19BUFBGV19MQVVOQ0hfVFlQRV9JREVOVElGSUVSX18AAwAAAGJnAA=='
+        )
+        decoded = tv_parse.decode_aul_cmdline(browser_preload_cmd)
+        self.assertEqual(decoded['Preloading'], 'true')
+        self.assertEqual(decoded['__K_CONTEXT_MGR_INTERNAL_LAUNCH_TYPE'], 'recovery')
+        self.assertEqual(decoded['__AUL_CALLER_APPID__'], 'tvctx-manager')
+
+        # Windowless preload PIDs are tagged preload=True; once they have a window -> preload=False
+        self.assertTrue(tv_parse.is_preload_process(browser_preload_cmd, has_window=False))
+        self.assertTrue(tv_parse.is_preload_process(netflix_preload_cmd, has_window=False))
+        self.assertFalse(tv_parse.is_preload_process(browser_preload_cmd, has_window=True))
+        self.assertFalse(tv_parse.is_preload_process('/opt/usr/apps/MoonfinApp/bin/MoonfinApp.moonfin', has_window=False))
+
+        # tv apps --running tags preload apps in JSON and human output
+        running_top = (
+            'Display State: On\n'
+            '  5 0x0226f468     28    443   1920  1080      0      0    0   O   24 1 0 0 1 V 1 DV 0 /usr/apps/com.samsung.tv.csfs/bin/csfs.dll\n'
+            '  9 0x022c2ae0    405    801   1920  1080      0      0    0   X   24 -1 2 1 1 V 0 NO 0 wrtjs\n'
+        )
+        cmdlines_sec = f'4573\t{browser_preload_cmd}\n6358\t{netflix_preload_cmd}\n801\t/opt/usr/apps/MoonfinApp/bin/MoonfinApp.moonfin\n'
+        apps_payload = (
+            running_top
+            + '\n===SECTION:APPS===\n' + SAMPLE_RUNNING
+            + '\n===SECTION:CMDLINES===\n' + cmdlines_sec
+        ).encode()
+        with patch('tv_session.execute', return_value=(0, apps_payload, b'', 0)):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', 'apps', '--running', '--json'])
+        self.assertEqual(code, 0, err)
+        rows = {r['app_id']: r for r in json.loads(out)}
+        self.assertTrue(rows['org.tizen.browser']['preload'])
+        self.assertTrue(rows['org.tizen.netflix-app']['preload'])
+        self.assertFalse(rows['MoonfinApp.moonfin']['preload'])
+
+        with patch('tv_session.execute', return_value=(0, apps_payload, b'', 0)):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', 'apps', '--running'])
+        self.assertEqual(code, 0, err)
+        self.assertIn('org.tizen.browser', out)
+        self.assertIn('[preload]', out)
+
+        # tv close-bg skips preload apps by default and closes only non-preload background user apps
+        close_bg_inspect = (
+            running_top
+            + '\n===APPS===\n' + SAMPLE_RUNNING
+            + '\n===CMDLINES===\n' + cmdlines_sec
+            + '\n===MEM===\n' + SAMPLE_FREE
+        ).encode()
+        with patch('tv_session.execute', side_effect=[(0, close_bg_inspect, b'', 0), (0, SAMPLE_FREE.encode(), b'', 0)]):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', '--json', 'close-bg'])
+        self.assertEqual(code, 0, err)
+        res = json.loads(out)
+        self.assertEqual(res['closed'], ['com.samsung.tv.cobalt-yt', 'MoonfinApp.moonfin'])
+        self.assertEqual(res['skipped_preload'], ['org.tizen.netflix-app', 'org.tizen.browser'])
+
+        # --include-preload opts into closing preload apps too
+        with patch('tv_session.execute', side_effect=[(0, close_bg_inspect, b'', 0), (0, SAMPLE_FREE.encode(), b'', 0)]):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', '--json', 'close-bg', '--include-preload'])
+        self.assertEqual(code, 0, err)
+        res_inc = json.loads(out)
+        self.assertIn('org.tizen.browser', res_inc['closed'])
+        self.assertIn('org.tizen.netflix-app', res_inc['closed'])
+        self.assertEqual(res_inc['skipped_preload'], [])
+
+    def test_shot_blank_drm_warnings_and_ocr_empty(self):
+        import hashlib as _hl
+        import zlib as _zl
+        # Build a 20x20 all-transparent RGBA PNG (matching Moonfin DRM compositor capture)
+        w, h = 20, 20
+        raw = b''.join(b'\x00' + b'\x00' * (w * 4) for _ in range(h))
+        def _chunk(kind, data):
+            return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', _zl.crc32(kind + data))
+        blank_png = (
+            b'\x89PNG\r\n\x1a\n'
+            + _chunk(b'IHDR', struct.pack('>2I5B', w, h, 8, 6, 0, 0, 0))
+            + _chunk(b'IDAT', _zl.compress(raw))
+            + _chunk(b'IEND', b'')
+        )
+        meta = f'{len(blank_png)} {_hl.sha256(blank_png).hexdigest()}\n'.encode()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = str(Path(tmp) / 'drm.png')
+            with patch('tv_session.execute', side_effect=[(0, meta, b'', 0), (0, b'', b'', 0)]), \
+                 patch('tv_session.pull_file', return_value=blank_png), \
+                 patch('tv_cli._run_ocr', return_value=''):
+                code, out, err = self._run_cli(['--tv', '192.0.2.10', '--json', 'shot', out_png, '--full', '--ocr'])
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            self.assertTrue(data['blank_frame'])
+            self.assertEqual(data['blank_reason'], 'transparent')
+            self.assertTrue(data['ocr_empty'])
+            self.assertIn('protected DRM', data['warning'])
+            self.assertTrue(any('OCR found no text' in w_msg for w_msg in data['warnings']))
+
+            # Human output warns on stderr and keeps path clean on stdout
+            with patch('tv_session.execute', side_effect=[(0, meta, b'', 0), (0, b'', b'', 0)]), \
+                 patch('tv_session.pull_file', return_value=blank_png), \
+                 patch('tv_cli._run_ocr', return_value=''):
+                code, out, err = self._run_cli(['--tv', '192.0.2.10', 'shot', out_png, '--full', '--ocr'])
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), out_png)
+            self.assertIn('tv shot: warning:', err)
+            self.assertIn('protected DRM', err)
+            self.assertIn('OCR found no text', err)
+
+    def test_session_stop_clean_streams_and_bye_race(self):
+        # Active session stop: clean JSON on stdout, zero stderr, rc 0
+        with patch('tv_session.stop', return_value=True):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', 'session', 'stop'])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, '')
+        self.assertEqual(json.loads(out), {'stopped': True})
+
+        # Already stopped: clean JSON on stdout, zero stderr, rc 0
+        with patch('tv_session.stop', return_value=False):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', 'session', 'stop'])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, '')
+        self.assertEqual(json.loads(out), {'stopped': False})
+
+        # BYE1 received before WRTE OKAY (sdbd CLSE race) still returns stopped=True
+        fake_conn = MagicMock()
+        fake_conn.__enter__.return_value = fake_conn
+        fake_conn.buffer = bytearray(b'BYE1')
+        session_info = {
+            'host': '192.0.2.10', 'port': 23456, 'key': b'\x22' * 32,
+            'key_hex': '22' * 32, 'dir': '/tmp/d', 'idle': 900, 'started': 1,
+        }
+        with patch('tv_session.exclusive', contextlib.nullcontext), \
+             patch('tv_session.load_session', return_value=session_info), \
+             patch('tv_session.clear_session') as clear_mock, \
+             patch('tv_session.DirectSDB', return_value=fake_conn), \
+             patch('tv_session.write_all', side_effect=SDBError('Stream closed before request acknowledged')):
+            self.assertTrue(tv_session.stop('192.0.2.10'))
+            clear_mock.assert_called_once_with('192.0.2.10')
+
+    def test_moonfin_play_progress_only_in_human_mode(self):
+        fake_jf = MagicMock()
+        fake_jf.resolve_playable_item.return_value = {
+            'Id': 'm1', 'Name': 'Movie 1', 'SeriesName': None, 'ParentIndexNumber': None, 'IndexNumber': None,
+        }
+        # First call returns None (triggers cold launch), second returns session
+        fake_jf.find_moonfin_session.side_effect = [
+            None,
+            {'Id': 'sess-1', 'Client': 'Moonfin', 'DeviceName': 'TV', 'SupportsRemoteControl': True},
+        ]
+        with patch('tv_cli._build_jellyfin_client', return_value=fake_jf), \
+             patch('tv_session.execute', return_value=(0, b'ok\n', b'', 0)), \
+             patch('time.sleep'):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', 'moonfin', 'play', 'Movie', '1'])
+        self.assertEqual(code, 0)
+        self.assertIn('Moonfin playing: Movie 1', out)
+        self.assertIn('launching Moonfin', err)
+
+        # In --json mode, stderr stays completely empty
+        fake_jf.find_moonfin_session.side_effect = [
+            None,
+            {'Id': 'sess-1', 'Client': 'Moonfin', 'DeviceName': 'TV', 'SupportsRemoteControl': True},
+        ]
+        with patch('tv_cli._build_jellyfin_client', return_value=fake_jf), \
+             patch('tv_session.execute', return_value=(0, b'ok\n', b'', 0)), \
+             patch('time.sleep'):
+            code, out, err = self._run_cli(['--tv', '192.0.2.10', '--json', 'moonfin', 'play', 'Movie', '1'])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, '')
+        self.assertEqual(json.loads(out)['item_id'], 'm1')
+
 
 if __name__ == '__main__':
     unittest.main()

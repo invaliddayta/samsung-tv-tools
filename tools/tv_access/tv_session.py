@@ -256,7 +256,14 @@ def stop(host):
         try:
             with DirectSDB(host, timeout=5) as conn:
                 conn.open('tcp:' + str(session['port']))
-                write_all(conn, session['key'] + b'STOP')
+                try:
+                    write_all(conn, session['key'] + b'STOP')
+                except SDBError:
+                    # SdbSession replies BYE1 and immediately closes its socket;
+                    # sdbd may deliver WRTE(BYE1)+CLSE before the WRTE OKAY.
+                    if bytes(conn.buffer[:4]) == b'BYE1':
+                        return True
+                    raise
                 reply = conn.read(4)
                 if reply != b'BYE1':
                     raise SDBError(f'Unexpected stop reply: {reply!r}')

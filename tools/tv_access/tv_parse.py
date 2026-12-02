@@ -1,7 +1,9 @@
 """Pure-Python parsers, key/app mappings and command builders for Samsung Tizen TVs."""
+import base64
 import json
 import re
 import shlex
+import struct
 import urllib.parse
 
 # Built-in friendly aliases -> preferred Tizen appIds (ordered by preference).
@@ -421,8 +423,88 @@ def is_protected_system_app(app_id):
     return False
 
 
-def select_background_apps(running, fg_pid=None, fg_appid=None, keep=(), include=()):
-    """Select killable background user apps while preserving foreground & system apps."""
+def decode_aul_cmdline(cmdline_text):
+    """Decode Tizen AUL base64 bundle key-value entries from `/proc/<pid>/cmdline`.
+
+    Tizen passes launch metadata as `<key> <base64-bundle>` pairs where each
+    binary bundle has header `<IHHI` (`total_len, ver, type, key_len`),
+    NUL-terminated key bytes, `<I` `val_len`, and NUL-terminated value bytes.
+    """
+    fields = {}
+    if not cmdline_text:
+        return fields
+    tokens = cmdline_text.replace('\x00', ' ').split()
+    for idx, tok in enumerate(tokens):
+        if len(tok) < 16 or len(tok) % 4 != 0:
+            continue
+        if not re.fullmatch(r'[A-Za-z0-9+/]+=*', tok):
+            continue
+        try:
+            raw = base64.b64decode(tok, validate=True)
+        except Exception:
+            continue
+        if len(raw) < 16:
+            continue
+        total, _ver, _typ, klen = struct.unpack_from('<IHHI', raw, 0)
+        if total != len(raw) or klen == 0 or 16 + klen > len(raw):
+            continue
+        key = raw[12:12 + klen].rstrip(b'\x00').decode('utf-8', errors='replace')
+        vlen = struct.unpack_from('<I', raw, 12 + klen)[0]
+        if 16 + klen + vlen > len(raw):
+            continue
+        val = raw[16 + klen:16 + klen + vlen].rstrip(b'\x00').decode('utf-8', errors='replace')
+        if key:
+            fields[key] = val
+    # Also capture plain-text fallback pairs like `Preloading true` if not base64-encoded.
+    for idx in range(len(tokens) - 1):
+        k, v = tokens[idx], tokens[idx + 1]
+        if k in ('Preloading', '__K_CONTEXT_MGR_INTERNAL_LAUNCH_TYPE', 'http://samsung.com/appcontrol/data/launch_mode'):
+            if k not in fields and not re.fullmatch(r'[A-Za-z0-9+/]{16,}={0,2}', v):
+                fields[k] = v
+    return fields
+
+
+def parse_proc_cmdlines(text):
+    """Parse `<pid>\\t<cmdline>` lines into `{pid: cmdline}`."""
+    result = {}
+    if not text:
+        return result
+    for line in text.splitlines():
+        if '\t' not in line:
+            continue
+        pid_str, cmdline = line.split('\t', 1)
+        pid_str = pid_str.strip()
+        if pid_str.isdigit():
+            result[int(pid_str)] = cmdline
+    return result
+
+
+def is_preload_process(cmdline_text, has_window=False):
+    """Return True if a running app PID is an untouched Tizen preload/recovery pool process.
+
+    When a user actually opens a preloaded app, Tizen reuses its PID (keeping the
+    original cmdline) and creates a top-level window in `enlightenment_info -topvwins`.
+    Once `has_window` is True, the app is treated as a real user app, not a preload.
+    """
+    if has_window or not cmdline_text:
+        return False
+    fields = decode_aul_cmdline(cmdline_text)
+    if fields.get('Preloading', '').lower() == 'true':
+        return True
+    if fields.get('__K_CONTEXT_MGR_INTERNAL_LAUNCH_TYPE', '').lower() in ('recovery', 'preload'):
+        return True
+    if fields.get('http://samsung.com/appcontrol/data/launch_mode', '').lower() == 'backgroundatstartup':
+        return True
+    if (
+        fields.get('__APPFW_LAUNCH_TYPE_IDENTIFIER__', '').lower() == 'bg'
+        and fields.get('__AUL_CALLER_APPID__', '') in ('org.tizen.litewebappservice', 'tvctx-manager')
+    ):
+        return True
+    return False
+
+
+def select_background_apps(running, fg_pid=None, fg_appid=None, keep=(), include=(), include_preload=False):
+    """Select killable background user apps while preserving foreground, system & preload apps."""
     keep_set = set(keep)
     include_set = set(include)
     if fg_appid:
@@ -439,6 +521,8 @@ def select_background_apps(running, fg_pid=None, fg_appid=None, keep=(), include
         if app_id in keep_set:
             continue
         if app_id not in include_set and is_protected_system_app(app_id):
+            continue
+        if not include_preload and item.get('preload') and app_id not in include_set:
             continue
         seen.add(app_id)
         targets.append(item)
@@ -512,27 +596,194 @@ def parse_pkginfo(text):
     return info
 
 
-def assess_playback(fg_fds_text='', pcm_status_text='', media_ctrl_state=None, upnp_transport=None, fg_appid=None):
-    """Determine whether media is actively playing on the TV."""
+# Samsung ALSA PCM devices used for remote/UI click sound effects (not media playback).
+_EFFECT_PCM_RE = re.compile(r'/card0/pcm[28]p/|/card3/pcm0p/|/pcm\d+c/')
+
+# Tizen OMX / GStreamer output/render threads that advance while actively playing
+# and drop to ~0 voluntary context switches when playback is paused.
+_RENDER_THREAD_PREFIXES = (
+    'render_thread',
+    'omx_outbuffer',
+    'omxaudiodec',
+    'OmxAudioThread',
+)
+_FEED_THREAD_PREFIXES = (
+    'video_appsrc',
+    'audio_appsrc',
+)
+
+# PulseAudio media roles that indicate real media playback (vs UI/system effects).
+_MEDIA_PULSE_ROLES = frozenset({'media', 'video', 'music', 'game'})
+
+
+def _parse_activity_snapshot(text):
+    proc_cpu = None
+    threads = {}
+    for line in (text or '').splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == 'PROC_CPU' and len(parts) >= 2 and parts[1].isdigit():
+            proc_cpu = int(parts[1])
+        elif len(parts) >= 3 and parts[-1].isdigit():
+            key = (parts[0], parts[1])
+            threads[key] = int(parts[-1])
+    return proc_cpu, threads
+
+
+def parse_playback_activity(act1_text, act2_text):
+    """Compare two `/proc/<pid>` thread/CPU snapshots separated by ~0.25s.
+
+    Returns a dict with `sampled`, `render_threads`, `render_delta`,
+    `feed_threads`, `feed_delta`, and `proc_cpu_delta`.
+    """
+    if not (act1_text or '').strip() or not (act2_text or '').strip():
+        return {
+            'sampled': False,
+            'render_threads': 0,
+            'render_delta': 0,
+            'feed_threads': 0,
+            'feed_delta': 0,
+            'proc_cpu_delta': None,
+        }
+    cpu1, t1 = _parse_activity_snapshot(act1_text)
+    cpu2, t2 = _parse_activity_snapshot(act2_text)
+    render_threads = 0
+    render_delta = 0
+    feed_threads = 0
+    feed_delta = 0
+    for key, v1 in t1.items():
+        if key not in t2:
+            continue
+        delta = max(0, t2[key] - v1)
+        name = key[1]
+        if name.startswith(_RENDER_THREAD_PREFIXES):
+            render_threads += 1
+            render_delta += delta
+        elif name.startswith(_FEED_THREAD_PREFIXES):
+            feed_threads += 1
+            feed_delta += delta
+    cpu_delta = max(0, cpu2 - cpu1) if (cpu1 is not None and cpu2 is not None) else None
+    return {
+        'sampled': True,
+        'render_threads': render_threads,
+        'render_delta': render_delta,
+        'feed_threads': feed_threads,
+        'feed_delta': feed_delta,
+        'proc_cpu_delta': cpu_delta,
+    }
+
+
+def parse_pulse_sink_inputs(text):
+    """Parse `corked|role|pid` lines from `pactl list sink-inputs`."""
+    streams = []
+    for line in (text or '').splitlines():
+        if '|' not in line:
+            continue
+        parts = line.strip().split('|', 2)
+        if len(parts) != 3:
+            continue
+        corked, role, pid_str = (p.strip() for p in parts)
+        streams.append({
+            'corked': corked.lower() == 'yes',
+            'role': role.lower(),
+            'pid': int(pid_str) if pid_str.isdigit() else None,
+        })
+    return streams
+
+
+def _has_media_alsa_pcm_running(pcm_status_text):
+    for line in (pcm_status_text or '').splitlines():
+        if 'RUNNING' not in line:
+            continue
+        if _EFFECT_PCM_RE.search(line):
+            continue
+        return True
+    return False
+
+
+def assess_playback(
+    fg_fds_text='',
+    pcm_status_text='',
+    media_ctrl_state=None,
+    upnp_transport=None,
+    fg_appid=None,
+    fg_act1_text='',
+    fg_act2_text='',
+    pulse_text='',
+    media_ctrl_server=None,
+    running_app_ids=None,
+):
+    """Determine whether media is actively playing, paused, or idle on the TV.
+
+    Distinguishes:
+    - Active hardware decoding (`decoder_rendering`) vs paused open decoders
+      (`decoder_paused`, where apps keep `/dev/video*` or `/dev/snd/compr*` open).
+    - Active PulseAudio media playback (`pulse_media_playing`, uncorked media role)
+      vs corked preload streams or transient Home/UI ALSA sound effects.
+    - Bare `alsa_pcm_running` is recorded as a diagnostic signal when a non-effect
+      playback PCM is running, but does NOT by itself mark `playing: True`.
+    """
     signals = []
     fds = fg_fds_text or ''
     has_video_dev = bool(re.search(r'/dev/video\d+', fds))
     has_compr_audio = bool(re.search(r'/dev/snd/comprC\d+D\d+', fds))
+    decoder_open = has_video_dev or has_compr_audio
     if has_video_dev:
         signals.append('video_decoder_open')
     if has_compr_audio:
         signals.append('compressed_audio_open')
-    if 'RUNNING' in (pcm_status_text or ''):
+
+    actively_decoding = False
+    if decoder_open:
+        act = parse_playback_activity(fg_act1_text, fg_act2_text)
+        if act['sampled']:
+            if act['render_threads'] > 0:
+                actively_decoding = act['render_delta'] >= 5
+            elif act['feed_threads'] > 0:
+                actively_decoding = act['feed_delta'] >= 5
+            elif act['proc_cpu_delta'] is not None:
+                actively_decoding = act['proc_cpu_delta'] >= 8
+            else:
+                actively_decoding = True
+            signals.append('decoder_rendering' if actively_decoding else 'decoder_paused')
+        else:
+            # Backwards-compatible fallback when caller did not sample activity.
+            actively_decoding = True
+
+    pulse_streams = parse_pulse_sink_inputs(pulse_text)
+    pulse_media_playing = any(
+        (not s['corked']) and s['role'] in _MEDIA_PULSE_ROLES
+        for s in pulse_streams
+    )
+    if pulse_media_playing:
+        signals.append('pulse_media_playing')
+
+    if _has_media_alsa_pcm_running(pcm_status_text):
         signals.append('alsa_pcm_running')
-    if upnp_transport == 'PLAYING':
+
+    upnp_playing = upnp_transport == 'PLAYING'
+    if upnp_playing:
         signals.append('upnp_playing')
-    # Tizen media-controller playback_state: 1=PLAYING, 2=PAUSED, 3=STOPPED
-    if media_ctrl_state == 1:
+
+    # Tizen media-controller playback_state: 1=PLAYING, 2=PAUSED, 3=STOPPED.
+    # Ignore stale buxton state if we know the recorded server app is not running.
+    mc_server_running = True
+    if media_ctrl_server and running_app_ids is not None:
+        mc_server_running = media_ctrl_server in running_app_ids
+    mc_playing = (media_ctrl_state == 1) and mc_server_running
+    if mc_playing:
         signals.append('media_controller_playing')
-    decoder_active = has_video_dev or has_compr_audio
-    playing = bool(signals)
+
+    decoder_active = bool(decoder_open and actively_decoding)
+    playing = bool(decoder_active or pulse_media_playing or upnp_playing or mc_playing)
+    paused = bool(decoder_open and not playing)
+    state = 'playing' if playing else ('paused' if paused else 'idle')
     return {
         'playing': playing,
+        'state': state,
+        'paused': paused,
+        'decoder_open': decoder_open,
         'decoder_active': decoder_active,
         'signals': signals,
     }

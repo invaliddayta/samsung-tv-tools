@@ -68,7 +68,14 @@ tv-shot /tmp/tv.png
   returns 124, transport failure returns 125.
 - A lost result can mean the command ran. Inspect effects before retrying.
 - Screenshots capture the compositor, not protected/hardware video or HDMI
-  planes, and can expose account data. Keep captures private.
+  planes, and can expose account data. Keep captures private. `tv shot` flags
+  blank/protected DRM frames and empty OCR results via stderr warnings and
+  `blank_frame` / `warnings` / `ocr_empty` in `--json`.
+- `tv status` distinguishes active decoding (`state: "playing"`) from paused
+  open decoders (`state: "paused"`, `playing: false`) and ignores transient UI
+  ALSA sound effects; `tv apps --running` tags warm-preload/recovery processes
+  as `[preload]` and `tv close-bg` skips them by default (`--include-preload`
+  opts in).
 - `tv update-moonfin` upgrades in place via `pkgcmd -i -t wgt` (never
   uninstalls) after backing up `MoonfinApp` and `apps_rw/MoonfinApp` locally so
   Jellyfin login and settings stay intact.

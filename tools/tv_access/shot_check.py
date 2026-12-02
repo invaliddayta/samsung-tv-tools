@@ -10,9 +10,13 @@ import sys
 import zlib
 
 DARK = 24  # channel values up to this count as black (RGB) or transparent (alpha)
-CONTENT_SHARE = 0.02  # an image with less visible content than this is "empty"
+BRIGHT = 231  # channel values above this count as white (RGB)
+UNIFORM_TOL = 8  # per-channel tolerance for near-uniform solid-color frames
+CONTENT_SHARE = 0.02  # an image with less visible/varied content than this is "empty"
 MAX_PIXELS = 8192 * 8192
 VISIBLE = bytes(value > DARK for value in range(256))
+TRANSPARENT = bytes(value <= DARK for value in range(256))
+NOT_BRIGHT = bytes(value <= BRIGHT for value in range(256))
 WARNING = ('tv-shot: warning: the screenshot is almost entirely black or transparent. '
            'Protected video, live TV and HDMI inputs are not captured; '
            'try again on Home or Settings.')
@@ -91,6 +95,127 @@ def visible_pixels(row, bpp):
     if bpp == 4:
         colour &= int.from_bytes(row[3::4].translate(VISIBLE), 'big')
     return bin(colour).count('1')
+
+
+def _opaque_pixels(row, bpp, width):
+    if bpp != 4:
+        return width
+    return bin(int.from_bytes(row[3::4].translate(VISIBLE), 'big')).count('1')
+
+
+def _non_white_pixels(row, bpp):
+    """Count pixels that are NOT opaque near-white."""
+    non_white = 0
+    for channel in range(3):
+        non_white |= int.from_bytes(row[channel::bpp].translate(NOT_BRIGHT), 'big')
+    if bpp == 4:
+        # Transparent pixels are not opaque white.
+        non_white |= int.from_bytes(row[3::4].translate(TRANSPARENT), 'big')
+    return bin(non_white).count('1')
+
+
+def _diff_from_ref_pixels(row, bpp, ref_tables):
+    """Count pixels differing by > UNIFORM_TOL from the reference pixel in any channel."""
+    diff = 0
+    for channel in range(bpp):
+        diff |= int.from_bytes(row[channel::bpp].translate(ref_tables[channel]), 'big')
+    return bin(diff).count('1')
+
+
+def inspect_png(data):
+    """Inspect a PNG capture for blank/protected DRM frames (transparent, black, white, or uniform).
+
+    Returns a dict with keys:
+      width, height, bpp, blank_frame, blank_reason, visible_fraction, warning
+    or None if the PNG cannot be decoded.
+    """
+    try:
+        png = read_png(data)
+        if png is None:
+            return None
+        width, height, bpp, raw = png
+        total = width * height
+        limit = total * CONTENT_SHARE
+        vis_total = 0
+        opaque_total = 0
+        non_white_total = 0
+        diff_total = 0
+        ref_tables = None
+        last = None
+        row_stats = (0, 0, 0, 0)
+        rows_seen = 0
+        for row in scanlines(width, height, bpp, raw):
+            rows_seen += 1
+            if ref_tables is None:
+                ref = tuple(row[:bpp])
+                ref_tables = [
+                    bytes(abs(v - ref[c]) > UNIFORM_TOL for v in range(256))
+                    for c in range(bpp)
+                ]
+            if row is not last:
+                v_cnt = visible_pixels(row, bpp)
+                o_cnt = _opaque_pixels(row, bpp, width)
+                nw_cnt = _non_white_pixels(row, bpp)
+                d_cnt = _diff_from_ref_pixels(row, bpp, ref_tables)
+                row_stats = (v_cnt, o_cnt, nw_cnt, d_cnt)
+                last = row
+            vis_total += row_stats[0]
+            opaque_total += row_stats[1]
+            non_white_total += row_stats[2]
+            diff_total += row_stats[3]
+            # Early exit once the frame has clearly crossed all content thresholds.
+            if vis_total >= limit and non_white_total >= limit and diff_total >= limit:
+                return {
+                    'width': width,
+                    'height': height,
+                    'bpp': bpp,
+                    'blank_frame': False,
+                    'blank_reason': None,
+                    'visible_fraction': round(vis_total / (rows_seen * width), 4),
+                    'warning': None,
+                }
+        vis_frac = vis_total / total
+        opaque_frac = opaque_total / total
+        non_white_frac = non_white_total / total
+        diff_frac = diff_total / total
+        blank_reason = None
+        warning = None
+        if vis_total < limit:
+            if bpp == 4 and opaque_frac < CONTENT_SHARE:
+                blank_reason = 'transparent'
+                warning = (
+                    f'blank/transparent capture ({vis_frac * 100:.1f}% visible); '
+                    'protected DRM video plane, live TV, or HDMI input is not captured by the compositor'
+                )
+            else:
+                blank_reason = 'black'
+                warning = (
+                    f'blank/black capture ({vis_frac * 100:.1f}% visible); '
+                    'protected DRM video plane, live TV, or HDMI input is not captured by the compositor'
+                )
+        elif non_white_total < limit:
+            blank_reason = 'white'
+            warning = (
+                f'blank/white capture ({(1.0 - non_white_frac) * 100:.1f}% white); '
+                'protected DRM video plane or blank overlay may be active'
+            )
+        elif diff_total < limit:
+            blank_reason = 'uniform'
+            warning = (
+                f'blank/uniform capture ({(1.0 - diff_frac) * 100:.1f}% single color); '
+                'protected DRM video plane or empty layer may be active'
+            )
+        return {
+            'width': width,
+            'height': height,
+            'bpp': bpp,
+            'blank_frame': blank_reason is not None,
+            'blank_reason': blank_reason,
+            'visible_fraction': round(vis_frac, 4),
+            'warning': warning,
+        }
+    except (ValueError, struct.error, zlib.error):
+        return None
 
 
 def mostly_empty(data):
