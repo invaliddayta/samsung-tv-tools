@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify tv_access artifact checksums
+        run: (cd tools/tv_access && sha256sum -c SHA256SUMS)
+      - name: Run tv_access unit tests
+        run: python3 -m unittest discover -s tools/tv_access/tests -v
+      - name: Run app_sync_guard unit tests
+        run: python3 -W error::ResourceWarning -m unittest discover -s tools/app_sync_guard/tests -v
+      - name: Run setup unit tests
+        run: python3 -W error::ResourceWarning -m unittest discover -s tools/tests -v
+      - name: Check compatibility metadata
+        run: python3 tools/tv_access/compat.py --check
