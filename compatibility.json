@@ -208,6 +208,22 @@
         "screenshot"
       ],
       "report": "https://github.com/invaliddayta/samsung-tv-tools/issues/11"
+    },
+    {
+      "model": "QN55S95CAFXZA (S95C, 2023)",
+      "build": "T-PTMCAKUC-REL-202408210127",
+      "tizen": "7.0",
+      "kernel": "5.4.77",
+      "arch": "armv7l",
+      "source": "community",
+      "reporter": "Clearmist",
+      "date": "2026-12-03",
+      "works": [
+        "root",
+        "keys",
+        "screenshot"
+      ],
+      "report": "https://github.com/invaliddayta/samsung-tv-tools/issues/12"
     }
   ]
 }

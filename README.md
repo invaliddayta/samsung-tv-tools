@@ -110,6 +110,7 @@ the [DNS guide](docs/tv-local-dns.md#status-read-this-first).
 | QE65LS03DAUXXU (The Frame, 2024) | 9.0 | `T-PTMDDEUC-0090-REL-202605141701` | root, keys, screenshot | [Liverpool1981](https://github.com/invaliddayta/samsung-tv-tools/issues/7) |
 | QE65S85D (S85D, 2024) | 9.0 | `T-PTMDDEUC-0090-REL-202609252355` | root, keys, screenshot | [ibrahimvarola](https://github.com/invaliddayta/samsung-tv-tools/issues/3) |
 | QE65S90CATXXH (S90C, 2023) | 9.0 | `T-PTMCDEUC-0090-REL-202603190158` | root, keys, screenshot | [multiflexi](https://github.com/invaliddayta/samsung-tv-tools/issues/11) |
+| QN55S95CAFXZA (S95C, 2023) | 7.0 | `T-PTMCAKUC-REL-202408210127` | root, keys, screenshot | [Clearmist](https://github.com/invaliddayta/samsung-tv-tools/issues/12) |
 | S90C | 7.0 | `T-PTMCUABC-REL-202307281530` | root, keys, screenshot | [PhrantiK](https://github.com/invaliddayta/samsung-tv-tools/issues/8) |
 | S90C | 9.0 | `T-PTMCDEUC-0090-REL-202603190158` | root, keys, screenshot | [ondererguven](https://github.com/invaliddayta/samsung-tv-tools/issues/4) |
 | S90C | 9.0 | `T-PTMCAKUC-0090-REL-202603190200` | root, screenshot | [chriseivert](https://github.com/invaliddayta/samsung-tv-tools/issues/5) |
