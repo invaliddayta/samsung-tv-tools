@@ -5,6 +5,7 @@ compatibility.json is the single source for --probe, --report and the README
 table. Run `python3 tools/tv_access/compat.py --write` after editing it.
 """
 import argparse
+from datetime import date
 import json
 from pathlib import Path
 import re
@@ -18,24 +19,43 @@ REPO = 'https://github.com/invaliddayta/samsung-tv-tools'
 START, END = '<!-- compatibility:start -->', '<!-- compatibility:end -->'
 SOURCES = {'maintainer', 'community'}
 BUILD_RE = re.compile(r'^T-[A-Z0-9]+(-[A-Z0-9]+)*$')
-REQUIRED = ('model', 'build', 'tizen', 'kernel', 'arch', 'source', 'date', 'works')
+REPORT_RE = re.compile(re.escape(REPO) + r'/issues/[1-9][0-9]*(?:#issuecomment-[1-9][0-9]*)?')
+REQUIRED_TEXT = ('model', 'build', 'tizen', 'kernel', 'arch', 'source', 'date')
+
+
+def _valid_cell(value):
+    """Plain text that fits in one Markdown table cell."""
+    return (isinstance(value, str) and bool(value) and value == value.strip()
+            and value.isprintable() and '|' not in value)
 
 
 def validate(data):
     """Raise ValueError unless the registry is consistent."""
-    if not isinstance(data, dict) or data.get('schema') != 1:
-        raise ValueError('compatibility.json: schema must be 1')
+    schema = data.get('schema') if isinstance(data, dict) else None
+    if type(schema) is not int or schema != 1:
+        raise ValueError('compatibility.json: schema must be the integer 1')
     features, devices = data.get('features'), data.get('devices')
-    if not isinstance(features, dict) or not isinstance(devices, list) or not devices:
+    if not isinstance(features, dict) or not features or not isinstance(devices, list) or not devices:
         raise ValueError('compatibility.json: features and devices are required')
+    for name, description in features.items():
+        if not _valid_cell(name) or not isinstance(description, str) or not description.strip():
+            raise ValueError(f'compatibility.json features: invalid name or description for {name!r}')
     seen = set()
     for index, device in enumerate(devices):
         where = f'compatibility.json device {index}'
-        missing = [key for key in REQUIRED if not device.get(key)]
-        if missing:
-            raise ValueError(f'{where}: missing {", ".join(missing)}')
+        if not isinstance(device, dict):
+            raise ValueError(f'{where}: expected an object')
+        for key in REQUIRED_TEXT:
+            if not _valid_cell(device.get(key)):
+                raise ValueError(f'{where}: {key} must be nonempty, trimmed text without newlines or |')
+        try:
+            reported = date.fromisoformat(device['date'])
+        except ValueError:
+            reported = None
+        if not reported or reported.isoformat() != device['date']:
+            raise ValueError(f'{where}: date must be a valid YYYY-MM-DD calendar date')
         build = device['build']
-        if not BUILD_RE.match(build):
+        if not BUILD_RE.fullmatch(build):
             raise ValueError(f'{where}: invalid build {build!r}')
         # One firmware build can ship on several models (S90C and S95C share builds).
         if (build, device['model']) in seen:
@@ -43,20 +63,36 @@ def validate(data):
         seen.add((build, device['model']))
         if device['source'] not in SOURCES:
             raise ValueError(f'{where}: source must be maintainer or community')
-        unknown = set(device['works']) - set(features)
-        if unknown or 'root' not in device['works']:
-            raise ValueError(f'{where}: works must include root and only known features')
+        works = device.get('works')
+        if (not isinstance(works, list) or 'root' not in works
+                or any(not isinstance(name, str) or name not in features for name in works)):
+            raise ValueError(f'{where}: works must be a list of known features including root')
+        if len(set(works)) != len(works):
+            raise ValueError(f'{where}: duplicate feature in works')
         if device['source'] == 'community':
-            if not device.get('reporter') or not str(device.get('report', '')).startswith(REPO + '/'):
-                raise ValueError(f'{where}: community reports need reporter and report link')
+            reporter = device.get('reporter')
+            if not _valid_cell(reporter) or any(c in reporter for c in '[]\\'):
+                raise ValueError(f'{where}: community reports need a plain-text reporter')
+            report = device.get('report')
+            if not isinstance(report, str) or not REPORT_RE.fullmatch(report):
+                raise ValueError(f'{where}: report must link to an issue or issue comment in {REPO}')
             # App removal is destructive; it stays limited to maintainer-tested builds.
-            if 'cleanup' in device['works']:
+            if 'cleanup' in works:
                 raise ValueError(f'{where}: cleanup can only be listed for maintainer-tested builds')
     return data
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'compatibility.json: duplicate key {key!r}')
+        result[key] = value
+    return result
+
+
 def load(path=REGISTRY):
-    return validate(json.loads(Path(path).read_text()))
+    return validate(json.loads(Path(path).read_text(), object_pairs_hook=_unique_object))
 
 
 def lookup(build, data=None):
@@ -146,7 +182,7 @@ def main():
             README.write_text(expected)
         return 0
     if expected != current:
-        print('README.md compatibility table is stale; run tools/tv_access/compat.py --write',
+        print('README.md compatibility table is stale; run python3 tools/tv_access/compat.py --write',
               file=sys.stderr)
         return 1
     return 0

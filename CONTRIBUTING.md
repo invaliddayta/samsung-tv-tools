@@ -26,12 +26,22 @@ nix develop --no-write-lock-file
 nix flake check --no-write-lock-file  # offline tests, no TV access
 ```
 
-After editing `compatibility.json`, regenerate the README table:
+For registry edits, keep one entry per model and firmware build. Different
+models can share a build. Use `YYYY-MM-DD` dates and list each confirmed
+feature in `works` once, using names from `features`. Every entry must include
+`root`; only maintainer-tested entries can list `cleanup`. Community entries
+need a `reporter` and a `report` URL pointing to an issue in this repository
+(`…/issues/42`) or a specific comment (`…/issues/42#issuecomment-123`).
+
+Regenerate the README table after editing `compatibility.json`. The metadata
+checks need only Python 3; `--check` does not modify the README.
 
 ```sh
 python3 tools/tv_access/compat.py --write
+python3 tools/tv_access/compat.py --check
+python3 -m unittest discover -s tools/tv_access/tests -p test_compat.py
 ```
 
 Keep changes small and say which TV and build you tested on. Do not commit
-firmware images, screenshots, reports or anything with account data.
+firmware images, screenshots, raw reports or anything with account data.
 Security issues: see [SECURITY.md](SECURITY.md).
